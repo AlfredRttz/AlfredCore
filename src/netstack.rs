@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
@@ -82,7 +82,7 @@ impl Device for TunnelDevice {
 /// Build a `smoltcp` IPv4 interface bound to the Cloudflare WARP client IP (default `172.16.0.2/32`).
 pub fn create_interface(device: &mut TunnelDevice, ipv4_str: &str) -> Result<Interface> {
     let ip = Ipv4Address::from_str(ipv4_str.trim())
-        .with_context(|| format!("invalid WARP IPv4 address: {ipv4_str}"))?;
+        .map_err(|_| anyhow::anyhow!("invalid WARP IPv4 address: {ipv4_str}"))?;
     let mut cfg = Config::new(HardwareAddress::Ip);
     cfg.random_seed = 0xA1F2_ED05_0001_0001;
     let mut iface = Interface::new(cfg, device, Instant::now());
