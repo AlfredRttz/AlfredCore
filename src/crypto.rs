@@ -8,7 +8,7 @@ use hkdf::Hkdf;
 use rand_core::OsRng;
 use sha2::Sha256;
 use std::sync::atomic::{AtomicU64, Ordering};
-use x25519_dalek::{PublicKey, StaticSecret};
+use boringtun::x25519::{PublicKey, StaticSecret};
 
 const FRAME_INFO: &[u8] = b"AlfredCore-v1-AEAD";
 
