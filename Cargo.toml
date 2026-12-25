@@ -1,8 +1,8 @@
 [package]
 name = "alfredcore"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Ultra-lightweight Rust tunnel core (WARP endpoint scanner, SOCKS5 engine, Psiphon chaining)"
+description = "Ultra-lightweight Rust tunnel core (WARP X25519/ChaCha20-Poly1305, endpoint scanner, SOCKS5 engine, Psiphon chaining)"
 license = "MIT"
 
 [[bin]]
@@ -11,11 +11,18 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.0"
+hkdf = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 tokio = { version = "1.40", features = ["full"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 
 [profile.release]
 opt-level = "z"

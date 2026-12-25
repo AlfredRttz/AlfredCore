@@ -1,0 +1,152 @@
+use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
+use hkdf::Hkdf;
+use rand_core::OsRng;
+use sha2::Sha256;
+use std::sync::atomic::{AtomicU64, Ordering};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+const FRAME_INFO: &[u8] = b"AlfredCore-v1-AEAD";
+
+/// An X25519 keypair encoded in WireGuard-compatible base64.
+#[derive(Debug, Clone)]
+pub struct WireGuardKeypair {
+    pub private_b64: String,
+    pub public_b64: String,
+}
+
+pub fn generate_keypair() -> WireGuardKeypair {
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let public = PublicKey::from(&secret);
+    WireGuardKeypair {
+        private_b64: B64.encode(secret.to_bytes()),
+        public_b64: B64.encode(public.to_bytes()),
+    }
+}
+
+/// Derive a 32-byte symmetric key from an X25519 shared secret using HKDF-SHA256.
+pub fn derive_session_key(my_private_b64: &str, peer_public_b64: &str, salt: &[u8]) -> Result<[u8; 32]> {
+    let priv_bytes: [u8; 32] = B64
+        .decode(my_private_b64)?
+        .try_into()
+        .map_err(|_| anyhow!("invalid private key length"))?;
+    let pub_bytes: [u8; 32] = B64
+        .decode(peer_public_b64)?
+        .try_into()
+        .map_err(|_| anyhow!("invalid public key length"))?;
+
+    let secret = StaticSecret::from(priv_bytes);
+    let peer = PublicKey::from(pub_bytes);
+    let shared = secret.diffie_hellman(&peer);
+
+    let hk = Hkdf::<Sha256>::new(Some(salt), shared.as_bytes());
+    let mut okm = [0u8; 32];
+    hk.expand(FRAME_INFO, &mut okm)
+        .map_err(|_| anyhow!("HKDF expand failed"))?;
+    Ok(okm)
+}
+
+/// Stateful ChaCha20-Poly1305 AEAD cipher with monotonic nonce counter and optional WireGuard reserved-byte header.
+pub struct SessionCipher {
+    cipher: ChaCha20Poly1305,
+    tx_counter: AtomicU64,
+}
+
+impl SessionCipher {
+    pub fn new(key: &[u8; 32]) -> Self {
+        Self {
+            cipher: ChaCha20Poly1305::new(key.into()),
+            tx_counter: AtomicU64::new(1),
+        }
+    }
+
+    fn nonce_from_counter(counter: u64) -> Nonce {
+        let mut n = [0u8; 12];
+        n[4..12].copy_from_slice(&counter.to_le_bytes());
+        *Nonce::from_slice(&n)
+    }
+
+    /// Encrypt `plaintext` with monotonic counter and optional AAD (e.g. session header).
+    /// Wire format: `[8-byte LE counter][ciphertext + 16-byte Poly1305 tag]`.
+    pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let ctr = self.tx_counter.fetch_add(1, Ordering::Relaxed);
+        let nonce = Self::nonce_from_counter(ctr);
+        let ct = self
+            .cipher
+            .encrypt(&nonce, Payload { msg: plaintext, aad })
+            .map_err(|_| anyhow!("AEAD seal failed"))?;
+        let mut out = Vec::with_capacity(8 + ct.len());
+        out.extend_from_slice(&ctr.to_le_bytes());
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Decrypt a frame produced by `seal`, verifying authenticity via Poly1305 tag.
+    pub fn open(&self, frame: &[u8], aad: &[u8]) -> Result<(u64, Vec<u8>)> {
+        if frame.len() < 8 + 16 {
+            return Err(anyhow!("encrypted frame too short"));
+        }
+        let ctr = u64::from_le_bytes(frame[..8].try_into()?);
+        let nonce = Self::nonce_from_counter(ctr);
+        let pt = self
+            .cipher
+            .decrypt(&nonce, Payload { msg: &frame[8..], aad })
+            .map_err(|_| anyhow!("AEAD authentication failed"))?;
+        Ok((ctr, pt))
+    }
+}
+
+/// Apply lightweight header obfuscation (XORing the first 4 bytes with a session mask) to evade static DPI signatures.
+pub fn obfuscate_wire_header(packet: &mut [u8], reserved: [u8; 3]) {
+    if packet.len() >= 4 {
+        packet[1] ^= reserved[0];
+        packet[2] ^= reserved[1];
+        packet[3] ^= reserved[2];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_derivation_and_aead_roundtrip() {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let salt = b"alfred-test-salt";
+        let ka = derive_session_key(&a.private_b64, &b.public_b64, salt).unwrap();
+        let kb = derive_session_key(&b.private_b64, &a.public_b64, salt).unwrap();
+        assert_eq!(ka, kb);
+
+        let ca = SessionCipher::new(&ka);
+        let cb = SessionCipher::new(&kb);
+        let aad = b"hdr";
+        let msg = b"hello alfredcore encrypted tunnel";
+
+        let frame = ca.seal(msg, aad).unwrap();
+        let (ctr, pt) = cb.open(&frame, aad).unwrap();
+        assert_eq!(ctr, 1);
+        assert_eq!(pt, msg);
+
+        // Tampering must fail authentication
+        let mut bad = frame.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        assert!(cb.open(&bad, aad).is_err());
+    }
+
+    #[test]
+    fn header_obfuscation_is_reversible() {
+        let mut pkt = [0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB];
+        let orig = pkt;
+        let res = [0x12, 0x34, 0x56];
+        obfuscate_wire_header(&mut pkt, res);
+        assert_ne!(pkt, orig);
+        obfuscate_wire_header(&mut pkt, res);
+        assert_eq!(pkt, orig);
+    }
+}

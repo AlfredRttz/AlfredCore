@@ -1,0 +1,142 @@
+use crate::crypto::generate_keypair;
+use anyhow::{anyhow, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Duration;
+
+const WARP_REG_URL: &str = "https://api.cloudflareclient.com/v0a2158/reg";
+const IDENTITY_FILE: &str = "wg.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarpIdentity {
+    pub device_id: String,
+    pub token: String,
+    pub private_key: String,
+    pub public_key: String,
+    pub peer_public_key: String,
+    pub ipv4: String,
+    pub ipv6: String,
+    pub endpoint: String,
+    pub reserved: [u8; 3],
+}
+
+impl WarpIdentity {
+    pub fn load(work_dir: &Path) -> Option<Self> {
+        let path = work_dir.join(IDENTITY_FILE);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save(&self, work_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(work_dir)?;
+        let path = work_dir.join(IDENTITY_FILE);
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Decode Cloudflare's base64 `client_id` into the 3-byte WireGuard reserved header.
+    pub fn parse_reserved(client_id_b64: &str) -> [u8; 3] {
+        match B64.decode(client_id_b64) {
+            Ok(b) if b.len() >= 3 => [b[0], b[1], b[2]],
+            _ => [0, 0, 0],
+        }
+    }
+}
+
+/// Load existing WARP identity from `work_dir/wg.json`, or register a fresh X25519 identity with Cloudflare WARP.
+pub async fn ensure_identity(work_dir: &Path) -> Result<WarpIdentity> {
+    if let Some(existing) = WarpIdentity::load(work_dir) {
+        return Ok(existing);
+    }
+
+    let kp = generate_keypair();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("okhttp/3.12.1")
+        .build()?;
+
+    let payload = json!({
+        "key": kp.public_key_b64(),
+        "install_id": "",
+        "fcm_token": "",
+        "tos": "2026-01-01T00:00:00.000+00:00",
+        "model": "Android",
+        "type": "Android",
+        "locale": "en_US",
+    });
+
+    let resp = client
+        .post(WARP_REG_URL)
+        .header("CF-Client-Version", "a-6.11-2223")
+        .json(&payload)
+        .send()
+        .await
+        .context("WARP registration request failed")?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("WARP registration HTTP {code}: {}", body.chars().take(200).collect::<String>()));
+    }
+
+    let v: Value = resp.json().await.context("invalid JSON from WARP registration")?;
+    let device_id = v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    let token = v.get("token").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    let cfg = v.get("config").ok_or_else(|| anyhow!("missing 'config' in WARP response"))?;
+
+    let client_id = cfg.get("client_id").and_then(|x| x.as_str()).unwrap_or_default();
+    let peer = cfg.get("peers").and_then(|x| x.as_array()).and_then(|a| a.first());
+    let peer_public_key = peer
+        .and_then(|p| p.get("public_key"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")
+        .to_string();
+    let endpoint = peer
+        .and_then(|p| p.get("endpoint"))
+        .and_then(|e| e.get("host"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("engage.cloudflareclient.com:2408")
+        .to_string();
+    let addrs = cfg.get("interface").and_then(|i| i.get("addresses"));
+    let ipv4 = addrs.and_then(|a| a.get("v4")).and_then(|x| x.as_str()).unwrap_or("172.16.0.2").to_string();
+    let ipv6 = addrs.and_then(|a| a.get("v6")).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+
+    let identity = WarpIdentity {
+        device_id,
+        token,
+        private_key: kp.private_b64,
+        public_key: kp.public_b64,
+        peer_public_key,
+        ipv4,
+        ipv6,
+        endpoint,
+        reserved: WarpIdentity::parse_reserved(client_id),
+    };
+    identity.save(work_dir)?;
+    Ok(identity)
+}
+
+trait KpExt {
+    fn public_key_b64(&self) -> &str;
+}
+
+impl KpExt for crate::crypto::WireGuardKeypair {
+    fn public_key_b64(&self) -> &str {
+        &self.public_b64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_decodes_three_bytes() {
+        let encoded = B64.encode([42u8, 99u8, 7u8]);
+        assert_eq!(WarpIdentity::parse_reserved(&encoded), [42, 99, 7]);
+        assert_eq!(WarpIdentity::parse_reserved("bad"), [0, 0, 0]);
+    }
+}

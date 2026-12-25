@@ -1,7 +1,9 @@
 mod config;
+mod crypto;
 mod psiphon;
 mod scanner;
 mod socks5;
+mod warp;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -22,6 +24,32 @@ async fn main() -> Result<()> {
         cli.scan,
         cli.ip
     );
+
+    // 0. Ensure WARP X25519 identity (load existing wg.json or register free Cloudflare WARP account)
+    if !cli.psiphon_only && !cli.scan_only {
+        match warp::ensure_identity(&cli.work_dir).await {
+            Ok(id) => {
+                eprintln!(
+                    "[alfredcore] identity ready: device={} ipv4={} reserved={:?}",
+                    id.device_id, id.ipv4, id.reserved
+                );
+                if cli.show_keys {
+                    println!("{}", serde_json::to_string_pretty(&id)?);
+                    return Ok(());
+                }
+            }
+            Err(err) => {
+                eprintln!("[alfredcore] WARP identity warning: {err:#}");
+                if cli.show_keys {
+                    return Err(err);
+                }
+            }
+        }
+    } else if cli.show_keys {
+        let id = warp::ensure_identity(&cli.work_dir).await?;
+        println!("{}", serde_json::to_string_pretty(&id)?);
+        return Ok(());
+    }
 
     // 1. Endpoint scan (unless --psiphon-only or explicit --peer is given)
     if !cli.psiphon_only {

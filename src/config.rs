@@ -60,6 +60,10 @@ pub struct Cli {
     /// Scan endpoints, print the fastest IP:port, and exit
     #[arg(long)]
     pub scan_only: bool,
+
+    /// Print the stored or newly registered WARP identity keys and exit
+    #[arg(long)]
+    pub show_keys: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
