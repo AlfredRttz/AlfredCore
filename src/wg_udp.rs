@@ -147,6 +147,12 @@ pub async fn run_udp_session(
                                     established = true;
                                     eprintln!("[alfredcore/wg] handshake established with {endpoint} (tunnel IP: {})", identity.ipv4);
                                 }
+                                // Drain any follow-up packets queued by boringtun after handshake completion.
+                                while let TunnResult::WriteToNetwork(queued) = tunn.decapsulate(None, &[], &mut dst) {
+                                    let mut qout = queued.to_vec();
+                                    apply_reserved(&mut qout, identity.reserved);
+                                    let _ = socket.send(&qout).await;
+                                }
                             }
                             TunnResult::WriteToTunnelV4(ip_pkt, _) => {
                                 if !established {

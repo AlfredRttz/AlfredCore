@@ -196,6 +196,11 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
                 }
             }
         }
+        // Close our half promptly when remote has sent FIN and we finished draining.
+        if state == TcpState::CloseWait && !sock.can_recv() && b.pending_tx.is_empty() {
+            b.to_client = None;
+            sock.close();
+        }
 
         // Reap finished sockets
         if matches!(state, TcpState::Closed) && b.reply.is_none() {
