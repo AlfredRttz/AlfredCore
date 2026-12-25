@@ -39,6 +39,7 @@ pub fn spawn_psiphon(
     upstream_socks: Option<&str>,
     region: Option<&str>,
     entries_path: Option<&Path>,
+    custom_dns: Option<&str>,
 ) -> Result<Child> {
     let bin = std::env::var("ALFRED_PSIPHON_BIN")
         .or_else(|_| std::env::var("AETHER_PSIPHON_BIN"))
@@ -47,10 +48,22 @@ pub fn spawn_psiphon(
     let state_dir = work_dir.join("psiphon");
     std::fs::create_dir_all(&state_dir)?;
 
+    let mut dns_servers = vec!["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"];
+    let custom_owned = custom_dns.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut dns_list: Vec<&str> = Vec::with_capacity(5);
+    if let Some(ref d) = custom_owned {
+        dns_list.push(d.as_str());
+    }
+    for s in dns_servers.drain(..) {
+        if custom_owned.as_deref() != Some(s) {
+            dns_list.push(s);
+        }
+    }
+
     let mut cfg = json!({
         "DataRootDirectory": state_dir.to_string_lossy(),
         "LocalSocksProxyPort": socks_port,
-        "DNSResolverAlternateServers": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"],
+        "DNSResolverAlternateServers": dns_list,
         "DisableLocalHTTPProxy": true,
     });
 

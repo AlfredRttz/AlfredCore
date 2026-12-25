@@ -1,5 +1,6 @@
 mod config;
 mod crypto;
+mod obfuscate;
 mod psiphon;
 mod scanner;
 mod socks5;
@@ -8,6 +9,7 @@ mod warp;
 use anyhow::{Context, Result};
 use clap::Parser;
 use config::{Cli, CoreState};
+use obfuscate::ObfsMode;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -17,12 +19,17 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&cli.work_dir).ok();
     let mut state = CoreState::load(&cli.work_dir);
 
+    let obfs = ObfsMode::parse(&cli.obfs);
+    let mtu = cli.mtu.clamp(576, 1420);
     eprintln!(
-        "[alfredcore] v{} starting (protocol={}, scan={}, ip={})",
+        "[alfredcore] v{} starting (protocol={}, scan={}, ip={}, obfs={:?}, mtu={}, dns={})",
         env!("CARGO_PKG_VERSION"),
         cli.protocol,
         cli.scan,
-        cli.ip
+        cli.ip,
+        obfs,
+        mtu,
+        cli.dns.as_deref().unwrap_or("default")
     );
 
     // 0. Ensure WARP X25519 identity (load existing wg.json or register free Cloudflare WARP account)
@@ -98,6 +105,7 @@ async fn main() -> Result<()> {
             None,
             cli.psiphon_region.as_deref(),
             cli.psiphon_server_entries.as_deref(),
+            cli.dns.as_deref(),
         )?;
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -122,6 +130,7 @@ async fn main() -> Result<()> {
             Some(&upstream_url),
             cli.psiphon_region.as_deref(),
             cli.psiphon_server_entries.as_deref(),
+            cli.dns.as_deref(),
         )?)
     } else {
         None

@@ -1,6 +1,6 @@
 [package]
 name = "alfredcore"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Ultra-lightweight Rust tunnel core (WARP X25519/ChaCha20-Poly1305, endpoint scanner, SOCKS5 engine, Psiphon chaining)"
 license = "MIT"

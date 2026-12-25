@@ -64,6 +64,18 @@ pub struct Cli {
     /// Print the stored or newly registered WARP identity keys and exit
     #[arg(long)]
     pub show_keys: bool,
+
+    /// Anti-DPI obfuscation mode: auto, off, junk, pad, mimic-quic, or full
+    #[arg(long, default_value = "auto")]
+    pub obfs: String,
+
+    /// Tunnel MTU tuned for mobile carriers (default 1280 avoids fragmentation)
+    #[arg(long, default_value_t = 1280)]
+    pub mtu: usize,
+
+    /// Optional custom DNS server for Psiphon/bootstrap (e.g. 1.1.1.1 or 178.22.122.100 for Shecan)
+    #[arg(long)]
+    pub dns: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
