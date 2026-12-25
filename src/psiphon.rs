@@ -78,9 +78,9 @@ pub fn spawn_psiphon(
     if let Some(r) = region.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AUTO")) {
         cfg["EgressRegion"] = json!(r.to_uppercase());
     }
+    let mut prepared_entries: Option<PathBuf> = None;
     if let Some(p) = entries_path {
-        let prepared = prepare_server_entries(p, work_dir)?;
-        cfg["RemoteServerListEntriesPath"] = json!(prepared.to_string_lossy());
+        prepared_entries = Some(prepare_server_entries(p, work_dir)?);
     }
 
     let cfg_path = work_dir.join("psiphon-config.json");
@@ -88,8 +88,11 @@ pub fn spawn_psiphon(
 
     let mut cmd = Command::new(&bin);
     cmd.arg("-config")
-        .arg(&cfg_path)
-        .current_dir(work_dir)
+        .arg(&cfg_path);
+    if let Some(ref entries_file) = prepared_entries {
+        cmd.arg("-serverList").arg(entries_file);
+    }
+    cmd.current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

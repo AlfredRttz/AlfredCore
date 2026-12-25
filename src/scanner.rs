@@ -16,8 +16,8 @@ const CF_PREFIXES: &[[u8; 3]] = &[
     [188, 114, 99],
 ];
 
-/// Ports commonly reachable for Cloudflare WARP / MASQUE across mobile operators.
-const WARP_PORTS: &[u16] = &[443, 2408, 500, 4500, 1701, 854, 864, 880, 908, 1074, 3476];
+/// WireGuard UDP ports commonly reachable for Cloudflare WARP across mobile operators (do not include TCP-only 443).
+const WARP_PORTS: &[u16] = &[2408, 500, 4500, 1701, 854, 864, 880, 908, 1074, 3476];
 
 #[derive(Debug, Clone)]
 pub struct ScanResult {
