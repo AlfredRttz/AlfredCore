@@ -1,5 +1,6 @@
 mod config;
 mod crypto;
+mod netstack;
 mod obfuscate;
 mod psiphon;
 mod scanner;
@@ -143,16 +144,23 @@ async fn main() -> Result<()> {
         None
     };
 
-    // 3b. Spawn WireGuard (boringtun) UDP handshake & keepalive session when identity + endpoint are ready
-    let wg_task = if let (Some(id), Some(ep)) = (warp_identity, selected_endpoint) {
-        Some(tokio::spawn(async move {
-            if let Err(err) = wg_udp::run_udp_session(id, ep, obfs, 20).await {
+    // 3b. Spawn WireGuard (boringtun) UDP + smoltcp IP stack when identity + endpoint are ready
+    let mut bg_tasks = Vec::new();
+    if let (Some(id), Some(ep)) = (warp_identity, selected_endpoint) {
+        let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let ipv4 = id.ipv4.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(err) = wg_udp::run_udp_session(id, ep, obfs, 20, rx_stack_to_wg, tx_wg_to_stack).await {
                 eprintln!("[alfredcore/wg] session stopped: {err:#}");
             }
-        }))
-    } else {
-        None
-    };
+        }));
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(err) = netstack::run_stack_loop(ipv4, mtu, rx_wg_to_stack, tx_stack_to_wg).await {
+                eprintln!("[alfredcore/netstack] stopped: {err:#}");
+            }
+        }));
+    }
 
     // 4. Run local SOCKS5 listener until Ctrl-C
     tokio::select! {
@@ -166,7 +174,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Some(task) = wg_task {
+    for task in bg_tasks {
         task.abort();
     }
     if let Some(ref mut child) = psiphon_child {

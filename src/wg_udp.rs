@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 
 const MAX_PACKET: usize = 2048;
 
@@ -65,6 +66,8 @@ pub async fn run_udp_session(
     endpoint: SocketAddr,
     obfs: ObfsMode,
     keepalive_secs: u16,
+    mut tx_from_stack: mpsc::Receiver<Vec<u8>>,
+    rx_to_stack: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
     let mut tunn = build_tunnel(&identity, keepalive_secs)?;
     let socket = UdpSocket::bind("0.0.0.0:0")
@@ -100,6 +103,21 @@ pub async fn run_udp_session(
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
+            Some(ip_pkt) = tx_from_stack.recv() => {
+                match tunn.encapsulate(&ip_pkt, &mut dst) {
+                    TunnResult::WriteToNetwork(pkt) => {
+                        let mut out = pkt.to_vec();
+                        apply_reserved(&mut out, identity.reserved);
+                        if let Err(err) = socket.send(&out).await {
+                            eprintln!("[alfredcore/wg] encap send error: {err}");
+                        }
+                    }
+                    TunnResult::Err(err) => {
+                        eprintln!("[alfredcore/wg] encap error: {err:?}");
+                    }
+                    _ => {}
+                }
+            }
             _ = timer.tick() => {
                 match tunn.update_timers(&mut dst) {
                     TunnResult::WriteToNetwork(pkt) => {
@@ -135,6 +153,7 @@ pub async fn run_udp_session(
                                     established = true;
                                     eprintln!("[alfredcore/wg] tunnel active (IPv4 pkt {} bytes)", ip_pkt.len());
                                 }
+                                let _ = rx_to_stack.try_send(ip_pkt.to_vec());
                             }
                             TunnResult::WriteToTunnelV6(ip_pkt, _) => {
                                 if !established {
