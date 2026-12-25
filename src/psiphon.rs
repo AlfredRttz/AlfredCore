@@ -65,6 +65,11 @@ pub fn spawn_psiphon(
         "LocalSocksProxyPort": socks_port,
         "DNSResolverAlternateServers": dns_list,
         "DisableLocalHTTPProxy": true,
+        "PropagationChannelId": "FFFFFFFFFFFFFFFF",
+        "SponsorId": "FFFFFFFFFFFFFFFF",
+        "ClientPlatform": "Android",
+        "ClientVersion": "1",
+        "EmitDiagnosticNotices": true,
     });
 
     if let Some(up) = upstream_socks {
