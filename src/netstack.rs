@@ -2,16 +2,18 @@ use anyhow::{anyhow, Result};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
-use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+use smoltcp::socket::udp::{PacketBuffer as UdpPacketBuffer, PacketMetadata, Socket as UdpSocket};
+use smoltcp::time::{Duration as SmolDuration, Instant};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 use tokio::sync::{mpsc, oneshot};
 
 const TCP_BUF_SIZE: usize = 65535;
 const RECV_CHUNK: usize = 16384;
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bidirectional byte stream backed by a `smoltcp` TCP socket inside the WireGuard tunnel.
 pub struct TunnelStream {
@@ -19,11 +21,18 @@ pub struct TunnelStream {
     pub rx: mpsc::Receiver<Vec<u8>>,
 }
 
-/// Request from the SOCKS5 listener asking `netstack` to open a TCP connection through WireGuard.
-pub struct TunnelDialRequest {
-    pub target: Ipv4Addr,
-    pub port: u16,
-    pub reply: oneshot::Sender<Result<TunnelStream>>,
+/// Request from the SOCKS5 listener asking `netstack` to open a TCP connection or resolve DNS through WireGuard.
+pub enum TunnelRequest {
+    DialTcp {
+        target: Ipv4Addr,
+        port: u16,
+        reply: oneshot::Sender<Result<TunnelStream>>,
+    },
+    ResolveA {
+        domain: String,
+        dns_server: Ipv4Addr,
+        reply: oneshot::Sender<Result<Ipv4Addr>>,
+    },
 }
 
 struct BridgeEntry {
@@ -32,7 +41,15 @@ struct BridgeEntry {
     from_client: Option<mpsc::Receiver<Vec<u8>>>,
     to_client: Option<mpsc::Sender<Vec<u8>>>,
     pending_tx: VecDeque<u8>,
+    pending_rx: Option<Vec<u8>>,
     client_closed: bool,
+}
+
+struct DnsEntry {
+    handle: SocketHandle,
+    tx_id: u16,
+    sent_at: StdInstant,
+    reply: Option<oneshot::Sender<Result<Ipv4Addr>>>,
 }
 
 /// In-memory L3 (IP) virtual network device bridging `smoltcp` to `boringtun` WireGuard channels.
@@ -108,10 +125,11 @@ impl Device for TunnelDevice {
 
 /// Build a `smoltcp` IPv4 interface bound to the Cloudflare WARP client IP (default `172.16.0.2/32`).
 pub fn create_interface(device: &mut TunnelDevice, ipv4_str: &str) -> Result<Interface> {
-    let ip = Ipv4Address::from_str(ipv4_str.trim())
+    let clean_ip = ipv4_str.split('/').next().unwrap_or(ipv4_str).trim();
+    let ip = Ipv4Address::from_str(clean_ip)
         .map_err(|_| anyhow!("invalid WARP IPv4 address: {ipv4_str}"))?;
     let mut cfg = Config::new(HardwareAddress::Ip);
-    cfg.random_seed = 0xA1F2_ED06_0001_0001;
+    cfg.random_seed = 0xA1F2_ED07_0001_0001;
     let mut iface = Interface::new(cfg, device, Instant::now());
     iface.update_ip_addrs(|addrs| {
         let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip), 32));
@@ -132,20 +150,144 @@ async fn flush_tx(device: &mut TunnelDevice, tx_to_wg: &mpsc::Sender<Vec<u8>>) -
     true
 }
 
+/// Build a minimal RFC 1035 DNS A-record query packet.
+pub fn build_dns_query_a(tx_id: u16, domain: &str) -> Result<Vec<u8>> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // RD=1
+    pkt.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in domain.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(anyhow!("invalid DNS label in '{domain}'"));
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&[0x00, 0x01]); // QTYPE=A
+    pkt.extend_from_slice(&[0x00, 0x01]); // QCLASS=IN
+    Ok(pkt)
+}
+
+fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
+    let mut jumps = 0;
+    loop {
+        if offset >= buf.len() || jumps > 64 {
+            return None;
+        }
+        let len = buf[offset];
+        if len & 0xC0 == 0xC0 {
+            if offset + 1 >= buf.len() {
+                return None;
+            }
+            return Some(offset + 2);
+        }
+        if len == 0 {
+            return Some(offset + 1);
+        }
+        offset += 1 + (len as usize);
+        jumps += 1;
+    }
+}
+
+/// Parse the first IPv4 A record matching `expected_tx_id` from a DNS response.
+pub fn parse_dns_response_a(buf: &[u8], expected_tx_id: u16) -> Option<Ipv4Addr> {
+    if buf.len() < 12 {
+        return None;
+    }
+    let id = u16::from_be_bytes([buf[0], buf[1]]);
+    if id != expected_tx_id {
+        return None;
+    }
+    let rcode = buf[3] & 0x0F;
+    if rcode != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut off = 12;
+    for _ in 0..qdcount {
+        off = skip_dns_name(buf, off)?;
+        if off + 4 > buf.len() {
+            return None;
+        }
+        off += 4;
+    }
+    for _ in 0..ancount {
+        off = skip_dns_name(buf, off)?;
+        if off + 10 > buf.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([buf[off], buf[off + 1]]);
+        let rclass = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
+        let rdlen = u16::from_be_bytes([buf[off + 8], buf[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > buf.len() {
+            return None;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            return Some(Ipv4Addr::new(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]));
+        }
+        off += rdlen;
+    }
+    None
+}
+
+fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>) {
+    dns_entries.retain_mut(|d| {
+        if d.reply.as_ref().is_some_and(|r| r.is_closed()) {
+            sockets.remove(d.handle);
+            return false;
+        }
+        if d.sent_at.elapsed() >= DNS_TIMEOUT {
+            if let Some(reply) = d.reply.take() {
+                let _ = reply.send(Err(anyhow!("tunnel DNS timeout")));
+            }
+            sockets.remove(d.handle);
+            return false;
+        }
+        let sock = sockets.get_mut::<UdpSocket>(d.handle);
+        if sock.can_recv() {
+            if let Ok((data, _meta)) = sock.recv() {
+                if let Some(ip) = parse_dns_response_a(data, d.tx_id) {
+                    if let Some(reply) = d.reply.take() {
+                        let _ = reply.send(Ok(ip));
+                    }
+                    sockets.remove(d.handle);
+                    return false;
+                }
+            }
+        }
+        true
+    });
+}
+
 fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
     let mut recv_buf = [0u8; RECV_CHUNK];
     bridges.retain_mut(|b| {
         let sock = sockets.get_mut::<TcpSocket>(b.handle);
         let state = sock.state();
 
-        // Notify SOCKS5 caller once the TCP handshake completes.
-        if b.reply.is_some() && sock.may_send() && state == TcpState::Established {
+        // Reap orphaned pending dials if SOCKS5 already timed out and dropped reply_rx.
+        if b.reply.as_ref().is_some_and(|r| r.is_closed()) {
+            sock.abort();
+            sockets.remove(b.handle);
+            return false;
+        }
+
+        // Notify SOCKS5 caller once the TCP handshake completes (including fast CloseWait).
+        if b.reply.is_some() && matches!(state, TcpState::Established | TcpState::CloseWait) {
             let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(128);
             let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(128);
             b.from_client = Some(rx_in);
             b.to_client = Some(tx_out);
             if let Some(reply) = b.reply.take() {
-                let _ = reply.send(Ok(TunnelStream { tx: tx_in, rx: rx_out }));
+                if reply.send(Ok(TunnelStream { tx: tx_in, rx: rx_out })).is_err() {
+                    sock.abort();
+                    sockets.remove(b.handle);
+                    return false;
+                }
             }
         }
 
@@ -181,29 +323,71 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             sock.close();
         }
 
-        // Drain smoltcp -> client
-        if sock.can_recv() {
-            if let Some(ref tx_out) = b.to_client {
-                while sock.can_recv() {
-                    match sock.recv_slice(&mut recv_buf) {
-                        Ok(n) if n > 0 => {
-                            if tx_out.try_send(recv_buf[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                        _ => break,
+        // If the client writer side disappeared completely, abort socket promptly.
+        if b.to_client.as_ref().is_some_and(|tx| tx.is_closed()) {
+            b.to_client = None;
+            b.pending_rx = None;
+            sock.abort();
+            sockets.remove(b.handle);
+            return false;
+        }
+
+        // Flush any unsent chunk first so we never drop bytes returned by sock.recv_slice.
+        let mut client_rx_closed = false;
+        if let Some(ref tx_out) = b.to_client {
+            if let Some(pending) = b.pending_rx.take() {
+                match tx_out.try_send(pending) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(unsent)) => {
+                        b.pending_rx = Some(unsent);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        client_rx_closed = true;
                     }
                 }
             }
+
+            // Only read new bytes from smoltcp once pending_rx is empty.
+            while !client_rx_closed && b.pending_rx.is_none() && sock.can_recv() {
+                match sock.recv_slice(&mut recv_buf) {
+                    Ok(n) if n > 0 => {
+                        let chunk = recv_buf[..n].to_vec();
+                        match tx_out.try_send(chunk) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(unsent)) => {
+                                b.pending_rx = Some(unsent);
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                client_rx_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
         }
-        // Close our half promptly when remote has sent FIN and we finished draining.
-        if state == TcpState::CloseWait && !sock.can_recv() && b.pending_tx.is_empty() {
+        if client_rx_closed {
+            b.to_client = None;
+            b.pending_rx = None;
+            sock.abort();
+            sockets.remove(b.handle);
+            return false;
+        }
+
+        // Close our half promptly when remote has sent FIN and we finished draining all buffered bytes.
+        if state == TcpState::CloseWait
+            && !sock.can_recv()
+            && b.pending_rx.is_none()
+            && b.pending_tx.is_empty()
+        {
             b.to_client = None;
             sock.close();
         }
 
-        // Reap finished sockets
-        if matches!(state, TcpState::Closed) && b.reply.is_none() {
+        // Reap finished sockets once pending_rx is also delivered.
+        if matches!(state, TcpState::Closed) && b.reply.is_none() && b.pending_rx.is_none() {
             sockets.remove(b.handle);
             return false;
         }
@@ -211,64 +395,118 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
     });
 }
 
-/// Run the background `smoltcp` poll loop bridging `SOCKS5` dial requests to `boringtun` UDP channels.
+/// Run the background `smoltcp` poll loop bridging `SOCKS5` TCP/DNS requests to `boringtun` UDP channels.
 pub async fn run_stack_loop(
     ipv4: String,
     mtu: usize,
     mut rx_from_wg: mpsc::Receiver<Vec<u8>>,
     tx_to_wg: mpsc::Sender<Vec<u8>>,
-    mut dial_rx: mpsc::Receiver<TunnelDialRequest>,
+    mut req_rx: mpsc::Receiver<TunnelRequest>,
 ) -> Result<()> {
     let mut device = TunnelDevice::new(mtu);
     let mut iface = create_interface(&mut device, &ipv4)?;
     let mut sockets = SocketSet::new(vec![]);
     let mut bridges: Vec<BridgeEntry> = Vec::new();
+    let mut dns_entries: Vec<DnsEntry> = Vec::new();
     let mut next_ephemeral: u16 = 40000;
-    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let mut next_tx_id: u16 = 1;
+    let mut tick = tokio::time::interval(Duration::from_millis(15));
 
-    eprintln!("[alfredcore/netstack] smoltcp TCP bridge ready (ip={ipv4}/32, mtu={mtu})");
+    eprintln!("[alfredcore/netstack] smoltcp TCP+DNS bridge ready (ip={ipv4}/32, mtu={mtu})");
 
     loop {
         tokio::select! {
-            Some(req) = dial_rx.recv() => {
-                let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
-                let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
-                let mut sock = TcpSocket::new(rx_buf, tx_buf);
-                let local_port = next_ephemeral;
-                next_ephemeral = if next_ephemeral >= 60000 { 40000 } else { next_ephemeral + 1 };
-                let remote = (IpAddress::Ipv4(Ipv4Address::from_bytes(&req.target.octets())), req.port);
-                match sock.connect(iface.context(), remote, local_port) {
-                    Ok(()) => {
+            Some(req) = req_rx.recv() => {
+                match req {
+                    TunnelRequest::DialTcp { target, port, reply } => {
+                        let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+                        let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+                        let mut sock = TcpSocket::new(rx_buf, tx_buf);
+                        sock.set_timeout(Some(SmolDuration::from_secs(60)));
+                        sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
+                        let local_port = next_ephemeral;
+                        next_ephemeral = if next_ephemeral >= 60000 { 40000 } else { next_ephemeral + 1 };
+                        let remote = (IpAddress::Ipv4(Ipv4Address::from_bytes(&target.octets())), port);
+                        match sock.connect(iface.context(), remote, local_port) {
+                            Ok(()) => {
+                                let handle = sockets.add(sock);
+                                bridges.push(BridgeEntry {
+                                    handle,
+                                    reply: Some(reply),
+                                    from_client: None,
+                                    to_client: None,
+                                    pending_tx: VecDeque::new(),
+                                    pending_rx: None,
+                                    client_closed: false,
+                                });
+                                let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
+                                if !flush_tx(&mut device, &tx_to_wg).await {
+                                    return Ok(());
+                                }
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(anyhow!("smoltcp connect error: {err:?}")));
+                            }
+                        }
+                    }
+                    TunnelRequest::ResolveA { domain, dns_server, reply } => {
+                        let tx_id = next_tx_id;
+                        next_tx_id = next_tx_id.wrapping_add(1).max(1);
+                        let query = match build_dns_query_a(tx_id, &domain) {
+                            Ok(q) => q,
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                                continue;
+                            }
+                        };
+                        let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 2048]);
+                        let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 512]);
+                        let mut sock = UdpSocket::new(rx_buf, tx_buf);
+                        let local_port = next_ephemeral;
+                        next_ephemeral = if next_ephemeral >= 60000 { 40000 } else { next_ephemeral + 1 };
+                        if sock.bind(local_port).is_err() {
+                            let _ = reply.send(Err(anyhow!("smoltcp UDP bind failed")));
+                            continue;
+                        }
+                        let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&dns_server.octets())), 53);
+                        if sock.send_slice(&query, dst).is_err() {
+                            let _ = reply.send(Err(anyhow!("smoltcp DNS send failed")));
+                            continue;
+                        }
                         let handle = sockets.add(sock);
-                        bridges.push(BridgeEntry {
+                        dns_entries.push(DnsEntry {
                             handle,
-                            reply: Some(req.reply),
-                            from_client: None,
-                            to_client: None,
-                            pending_tx: VecDeque::new(),
-                            client_closed: false,
+                            tx_id,
+                            sent_at: StdInstant::now(),
+                            reply: Some(reply),
                         });
                         let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                         if !flush_tx(&mut device, &tx_to_wg).await {
                             return Ok(());
                         }
                     }
-                    Err(err) => {
-                        let _ = req.reply.send(Err(anyhow!("smoltcp connect error: {err:?}")));
-                    }
                 }
             }
             Some(pkt) = rx_from_wg.recv() => {
                 device.push_rx(pkt);
+                // Drain any additional packets already buffered to reduce poll overhead.
+                for _ in 0..32 {
+                    match rx_from_wg.try_recv() {
+                        Ok(more) => device.push_rx(more),
+                        Err(_) => break,
+                    }
+                }
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
+                pump_dns(&mut sockets, &mut dns_entries);
                 pump_bridges(&mut sockets, &mut bridges);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 if !flush_tx(&mut device, &tx_to_wg).await {
                     return Ok(());
                 }
             }
-            _ = tick.tick() => {
+            _ = tick.tick(), if !bridges.is_empty() || !dns_entries.is_empty() => {
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
+                pump_dns(&mut sockets, &mut dns_entries);
                 pump_bridges(&mut sockets, &mut bridges);
                 if !flush_tx(&mut device, &tx_to_wg).await {
                     return Ok(());
@@ -285,11 +523,33 @@ mod tests {
     #[test]
     fn tunnel_device_queues_and_interface_init() {
         let mut dev = TunnelDevice::new(1280);
-        let mut iface = create_interface(&mut dev, "172.16.0.2").unwrap();
+        let mut iface = create_interface(&mut dev, "172.16.0.2/32").unwrap();
         assert_eq!(iface.ipv4_addr(), Some(Ipv4Address::new(172, 16, 0, 2)));
         dev.push_rx(vec![0x45, 0x00, 0x00, 0x14]);
         let mut sockets = SocketSet::new(vec![]);
         let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);
         assert!(dev.rx_queue.is_empty());
+    }
+
+    #[test]
+    fn dns_query_and_compressed_response_roundtrip() {
+        let q = build_dns_query_a(0x1234, "example.com").unwrap();
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+        // Craft response: header + question + compressed A answer (1.2.3.4)
+        let mut resp = q.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6] = 0x00;
+        resp[7] = 0x01; // ANCOUNT=1
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, // name pointer to offset 12
+            0x00, 0x01, // A
+            0x00, 0x01, // IN
+            0x00, 0x00, 0x00, 0x3C, // TTL
+            0x00, 0x04, // RDLENGTH
+            1, 2, 3, 4,
+        ]);
+        assert_eq!(parse_dns_response_a(&resp, 0x1234), Some(Ipv4Addr::new(1, 2, 3, 4)));
+        assert_eq!(parse_dns_response_a(&resp, 0x9999), None);
     }
 }

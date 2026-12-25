@@ -7,7 +7,7 @@ use std::process::Stdio;
 use tokio::process::{Child, Command};
 
 /// Unpack a zlib-compressed Psiphon server list (.dat) into plain server entries (.txt).
-/// If the file is already plain text, copy it through unchanged.
+/// Normalizes line endings to LF with a trailing newline so Go scanners always parse every entry.
 pub fn prepare_server_entries(src: &Path, work_dir: &Path) -> Result<PathBuf> {
     let raw = std::fs::read(src).with_context(|| format!("read {}", src.display()))?;
     let out = work_dir.join("psiphon-servers.txt");
@@ -25,14 +25,21 @@ pub fn prepare_server_entries(src: &Path, work_dir: &Path) -> Result<PathBuf> {
         String::from_utf8(raw).context("server entries file is neither zlib JSON nor UTF-8 text")?
     };
 
-    if entries.trim().is_empty() {
+    let normalized = entries.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
         return Err(anyhow!("Psiphon server entries list is empty"));
     }
-    std::fs::write(&out, entries)?;
+    let line_count = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+    let mut final_text = String::with_capacity(trimmed.len() + 1);
+    final_text.push_str(trimmed);
+    final_text.push('\n');
+    std::fs::write(&out, final_text)?;
+    eprintln!("[alfredcore/psiphon] prepared {line_count} server entries -> {}", out.display());
     Ok(out)
 }
 
-/// Spawn `psiphon-tunnel-core` (path from `AETHER_PSIPHON_BIN` or `ALFRED_PSIPHON_BIN`).
+/// Spawn `psiphon-tunnel-core` (path from `ALFRED_PSIPHON_BIN` or `AETHER_PSIPHON_BIN`).
 pub fn spawn_psiphon(
     work_dir: &Path,
     socks_port: u16,
@@ -49,7 +56,10 @@ pub fn spawn_psiphon(
     std::fs::create_dir_all(&state_dir)?;
 
     let mut dns_servers = vec!["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"];
-    let custom_owned = custom_dns.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let custom_owned = custom_dns
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut dns_list: Vec<&str> = Vec::with_capacity(5);
     if let Some(ref d) = custom_owned {
         dns_list.push(d.as_str());
@@ -75,7 +85,10 @@ pub fn spawn_psiphon(
     if let Some(up) = upstream_socks {
         cfg["UpstreamProxyURL"] = json!(up);
     }
-    if let Some(r) = region.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AUTO")) {
+    if let Some(r) = region
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AUTO"))
+    {
         cfg["EgressRegion"] = json!(r.to_uppercase());
     }
     let mut prepared_entries: Option<PathBuf> = None;
@@ -88,7 +101,9 @@ pub fn spawn_psiphon(
 
     let mut cmd = Command::new(&bin);
     cmd.arg("-config")
-        .arg(&cfg_path);
+        .arg(&cfg_path)
+        .arg("-dataRootDirectory")
+        .arg(&state_dir);
     if let Some(ref entries_file) = prepared_entries {
         cmd.arg("-serverList").arg(entries_file);
     }
@@ -108,6 +123,33 @@ pub fn spawn_psiphon(
         cmd.env("SSL_CERT_DIR", cert_dirs);
     }
 
-    eprintln!("[alfredcore] launching Psiphon on 127.0.0.1:{socks_port}");
-    cmd.spawn().with_context(|| format!("failed to spawn Psiphon binary: {bin}"))
+    eprintln!(
+        "[alfredcore/psiphon] launching on 127.0.0.1:{socks_port} (upstream={})",
+        upstream_socks.unwrap_or("direct")
+    );
+    cmd.spawn()
+        .with_context(|| format!("failed to spawn Psiphon binary: {bin}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    #[test]
+    fn prepare_entries_unpacks_and_appends_newline() {
+        let dir = std::env::temp_dir().join(format!("alfredcore_psiphon_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.dat");
+        let payload = serde_json::json!({ "data": "aaaa\r\nbbbb" }).to_string();
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload.as_bytes()).unwrap();
+        std::fs::write(&src, enc.finish().unwrap()).unwrap();
+
+        let out = prepare_server_entries(&src, &dir).unwrap();
+        let content = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(content, "aaaa\nbbbb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

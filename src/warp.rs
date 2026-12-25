@@ -23,17 +23,33 @@ pub struct WarpIdentity {
 }
 
 impl WarpIdentity {
-    pub fn load(work_dir: &Path) -> Option<Self> {
-        let path = work_dir.join(IDENTITY_FILE);
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+    pub fn is_valid(&self) -> bool {
+        let priv_ok = B64.decode(self.private_key.trim()).map(|b| b.len() == 32).unwrap_or(false);
+        let peer_ok = B64.decode(self.peer_public_key.trim()).map(|b| b.len() == 32).unwrap_or(false);
+        let ip_ok = !self.ipv4.trim().is_empty();
+        priv_ok && peer_ok && ip_ok
     }
 
+    pub fn load(work_dir: &Path) -> Option<Self> {
+        let path = work_dir.join(IDENTITY_FILE);
+        let parsed: Self = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())?;
+        if parsed.is_valid() {
+            Some(parsed)
+        } else {
+            eprintln!("[alfredcore] ignoring corrupt or incomplete {}", path.display());
+            None
+        }
+    }
+
+    /// Write `wg.json` atomically so process kills mid-write cannot corrupt the stored identity.
     pub fn save(&self, work_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(work_dir)?;
         let path = work_dir.join(IDENTITY_FILE);
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        let tmp = work_dir.join(format!("{IDENTITY_FILE}.tmp"));
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &path)?;
         Ok(())
     }
 
@@ -79,7 +95,10 @@ pub async fn ensure_identity(work_dir: &Path) -> Result<WarpIdentity> {
     if !resp.status().is_success() {
         let code = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("WARP registration HTTP {code}: {}", body.chars().take(200).collect::<String>()));
+        return Err(anyhow!(
+            "WARP registration HTTP {code}: {}",
+            body.chars().take(200).collect::<String>()
+        ));
     }
 
     let v: Value = resp.json().await.context("invalid JSON from WARP registration")?;
@@ -101,7 +120,15 @@ pub async fn ensure_identity(work_dir: &Path) -> Result<WarpIdentity> {
         .unwrap_or("engage.cloudflareclient.com:2408")
         .to_string();
     let addrs = cfg.get("interface").and_then(|i| i.get("addresses"));
-    let ipv4 = addrs.and_then(|a| a.get("v4")).and_then(|x| x.as_str()).unwrap_or("172.16.0.2").to_string();
+    let ipv4 = addrs
+        .and_then(|a| a.get("v4"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("172.16.0.2")
+        .split('/')
+        .next()
+        .unwrap_or("172.16.0.2")
+        .trim()
+        .to_string();
     let ipv6 = addrs.and_then(|a| a.get("v6")).and_then(|x| x.as_str()).unwrap_or_default().to_string();
 
     let identity = WarpIdentity {
@@ -138,5 +165,21 @@ mod tests {
         let encoded = B64.encode([42u8, 99u8, 7u8]);
         assert_eq!(WarpIdentity::parse_reserved(&encoded), [42, 99, 7]);
         assert_eq!(WarpIdentity::parse_reserved("bad"), [0, 0, 0]);
+    }
+
+    #[test]
+    fn validation_rejects_bad_keys() {
+        let bad = WarpIdentity {
+            device_id: "x".into(),
+            token: "t".into(),
+            private_key: "short".into(),
+            public_key: "short".into(),
+            peer_public_key: "short".into(),
+            ipv4: "".into(),
+            ipv6: "".into(),
+            endpoint: "".into(),
+            reserved: [0, 0, 0],
+        };
+        assert!(!bad.is_valid());
     }
 }
