@@ -1,0 +1,68 @@
+name: Build AlfredCore (Linux & Android arm64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  test-linux:
+    name: Test on Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked || cargo test
+
+  build-android-arm64:
+    name: Build libalfredcore.so (arm64-v8a)
+    runs-on: ubuntu-latest
+    needs: test-linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+
+      - name: Build release binary for arm64-v8a
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          cargo build --release --target aarch64-linux-android
+          mkdir -p dist
+          cp target/aarch64-linux-android/release/alfredcore dist/libalfredcore.so
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded dist/libalfredcore.so || true
+          ls -lh dist/libalfredcore.so
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libalfredcore-arm64-v8a
+          path: dist/libalfredcore.so
+          retention-days: 30
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="alfredcore-b${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" dist/libalfredcore.so \
+            --title "AlfredCore v0.1.0 - Build #${GITHUB_RUN_NUMBER}" \
+            --notes "Stripped Rust arm64-v8a binary (libalfredcore.so) built via GitHub Actions."

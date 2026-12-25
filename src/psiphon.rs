@@ -1,0 +1,92 @@
+use anyhow::{anyhow, Context, Result};
+use flate2::read::ZlibDecoder;
+use serde_json::json;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+
+/// Unpack a zlib-compressed Psiphon server list (.dat) into plain server entries (.txt).
+/// If the file is already plain text, copy it through unchanged.
+pub fn prepare_server_entries(src: &Path, work_dir: &Path) -> Result<PathBuf> {
+    let raw = std::fs::read(src).with_context(|| format!("read {}", src.display()))?;
+    let out = work_dir.join("psiphon-servers.txt");
+
+    let mut decoder = ZlibDecoder::new(raw.as_slice());
+    let mut unpacked = String::new();
+    let entries = if decoder.read_to_string(&mut unpacked).is_ok() {
+        let v: serde_json::Value = serde_json::from_str(&unpacked)
+            .context("invalid JSON inside zlib psiphon_servers.dat")?;
+        v.get("data")
+            .and_then(|d| d.as_str())
+            .ok_or_else(|| anyhow!("missing 'data' field in psiphon_servers.dat"))?
+            .to_string()
+    } else {
+        String::from_utf8(raw).context("server entries file is neither zlib JSON nor UTF-8 text")?
+    };
+
+    if entries.trim().is_empty() {
+        return Err(anyhow!("Psiphon server entries list is empty"));
+    }
+    std::fs::write(&out, entries)?;
+    Ok(out)
+}
+
+/// Spawn `psiphon-tunnel-core` (path from `AETHER_PSIPHON_BIN` or `ALFRED_PSIPHON_BIN`).
+pub fn spawn_psiphon(
+    work_dir: &Path,
+    socks_port: u16,
+    upstream_socks: Option<&str>,
+    region: Option<&str>,
+    entries_path: Option<&Path>,
+) -> Result<Child> {
+    let bin = std::env::var("ALFRED_PSIPHON_BIN")
+        .or_else(|_| std::env::var("AETHER_PSIPHON_BIN"))
+        .context("set ALFRED_PSIPHON_BIN or AETHER_PSIPHON_BIN to psiphon-tunnel-core binary")?;
+
+    let state_dir = work_dir.join("psiphon");
+    std::fs::create_dir_all(&state_dir)?;
+
+    let mut cfg = json!({
+        "DataRootDirectory": state_dir.to_string_lossy(),
+        "LocalSocksProxyPort": socks_port,
+        "DNSResolverAlternateServers": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"],
+        "DisableLocalHTTPProxy": true,
+    });
+
+    if let Some(up) = upstream_socks {
+        cfg["UpstreamProxyURL"] = json!(up);
+    }
+    if let Some(r) = region.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AUTO")) {
+        cfg["EgressRegion"] = json!(r.to_uppercase());
+    }
+    if let Some(p) = entries_path {
+        let prepared = prepare_server_entries(p, work_dir)?;
+        cfg["RemoteServerListEntriesPath"] = json!(prepared.to_string_lossy());
+    }
+
+    let cfg_path = work_dir.join("psiphon-config.json");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-config")
+        .arg(&cfg_path)
+        .current_dir(work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+
+    // Ensure Go/Psiphon finds Android Conscrypt root certificates on Android 14+.
+    let cert_dirs = ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"]
+        .into_iter()
+        .filter(|d| Path::new(d).is_dir())
+        .collect::<Vec<_>>()
+        .join(":");
+    if !cert_dirs.is_empty() {
+        cmd.env("SSL_CERT_DIR", cert_dirs);
+    }
+
+    eprintln!("[alfredcore] launching Psiphon on 127.0.0.1:{socks_port}");
+    cmd.spawn().with_context(|| format!("failed to spawn Psiphon binary: {bin}"))
+}
