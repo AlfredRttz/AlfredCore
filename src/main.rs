@@ -144,11 +144,14 @@ async fn main() -> Result<()> {
         None
     };
 
-    // 3b. Spawn WireGuard (boringtun) UDP + smoltcp IP stack when identity + endpoint are ready
+    // 3b. Spawn WireGuard (boringtun) UDP + smoltcp TCP bridge when identity + endpoint are ready
     let mut bg_tasks = Vec::new();
+    let mut tunnel_dialer: Option<tokio::sync::mpsc::Sender<netstack::TunnelDialRequest>> = None;
     if let (Some(id), Some(ep)) = (warp_identity, selected_endpoint) {
         let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
         let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let (dial_tx, dial_rx) = tokio::sync::mpsc::channel::<netstack::TunnelDialRequest>(128);
+        tunnel_dialer = Some(dial_tx);
         let ipv4 = id.ipv4.clone();
         bg_tasks.push(tokio::spawn(async move {
             if let Err(err) = wg_udp::run_udp_session(id, ep, obfs, 20, rx_stack_to_wg, tx_wg_to_stack).await {
@@ -156,7 +159,7 @@ async fn main() -> Result<()> {
             }
         }));
         bg_tasks.push(tokio::spawn(async move {
-            if let Err(err) = netstack::run_stack_loop(ipv4, mtu, rx_wg_to_stack, tx_stack_to_wg).await {
+            if let Err(err) = netstack::run_stack_loop(ipv4, mtu, rx_wg_to_stack, tx_stack_to_wg, dial_rx).await {
                 eprintln!("[alfredcore/netstack] stopped: {err:#}");
             }
         }));
@@ -164,7 +167,7 @@ async fn main() -> Result<()> {
 
     // 4. Run local SOCKS5 listener until Ctrl-C
     tokio::select! {
-        res = socks5::serve(&cli.bind) => {
+        res = socks5::serve(&cli.bind, tunnel_dialer) => {
             if let Err(err) = res {
                 eprintln!("[alfredcore] listener error: {err:#}");
             }
