@@ -5,12 +5,14 @@ mod psiphon;
 mod scanner;
 mod socks5;
 mod warp;
+mod wg_udp;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use config::{Cli, CoreState};
 use obfuscate::ObfsMode;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[tokio::main]
@@ -33,6 +35,7 @@ async fn main() -> Result<()> {
     );
 
     // 0. Ensure WARP X25519 identity (load existing wg.json or register free Cloudflare WARP account)
+    let mut warp_identity: Option<Arc<warp::WarpIdentity>> = None;
     if !cli.psiphon_only && !cli.scan_only {
         match warp::ensure_identity(&cli.work_dir).await {
             Ok(id) => {
@@ -44,6 +47,7 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&id)?);
                     return Ok(());
                 }
+                warp_identity = Some(Arc::new(id));
             }
             Err(err) => {
                 eprintln!("[alfredcore] WARP identity warning: {err:#}");
@@ -59,9 +63,11 @@ async fn main() -> Result<()> {
     }
 
     // 1. Endpoint scan (unless --psiphon-only or explicit --peer is given)
+    let mut selected_endpoint: Option<SocketAddr> = None;
     if !cli.psiphon_only {
         if let Some(peer) = &cli.peer {
             eprintln!("[alfredcore] using pinned endpoint: {peer}");
+            selected_endpoint = peer.parse().ok();
             state.last_endpoint = Some(peer.clone());
             state.protocol = Some(cli.protocol.clone());
             state.save(&cli.work_dir);
@@ -79,6 +85,7 @@ async fn main() -> Result<()> {
                     best.latency_ms,
                     results.len()
                 );
+                selected_endpoint = Some(best.addr);
                 state.last_endpoint = Some(best.addr.to_string());
                 state.last_latency_ms = Some(best.latency_ms);
                 state.protocol = Some(cli.protocol.clone());
@@ -136,6 +143,17 @@ async fn main() -> Result<()> {
         None
     };
 
+    // 3b. Spawn WireGuard (boringtun) UDP handshake & keepalive session when identity + endpoint are ready
+    let wg_task = if let (Some(id), Some(ep)) = (warp_identity, selected_endpoint) {
+        Some(tokio::spawn(async move {
+            if let Err(err) = wg_udp::run_udp_session(id, ep, obfs, 20).await {
+                eprintln!("[alfredcore/wg] session stopped: {err:#}");
+            }
+        }))
+    } else {
+        None
+    };
+
     // 4. Run local SOCKS5 listener until Ctrl-C
     tokio::select! {
         res = socks5::serve(&cli.bind) => {
@@ -148,6 +166,9 @@ async fn main() -> Result<()> {
         }
     }
 
+    if let Some(task) = wg_task {
+        task.abort();
+    }
     if let Some(ref mut child) = psiphon_child {
         let _ = child.kill().await;
     }

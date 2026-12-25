@@ -1,8 +1,8 @@
 [package]
 name = "alfredcore"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Ultra-lightweight Rust tunnel core (WARP X25519/ChaCha20-Poly1305, endpoint scanner, SOCKS5 engine, Psiphon chaining)"
+description = "Ultra-lightweight Rust tunnel core (WARP WireGuard/boringtun, anti-DPI obfuscation, endpoint scanner, SOCKS5, Psiphon chaining)"
 license = "MIT"
 
 [[bin]]
@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"
+boringtun = "0.6"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.0"
