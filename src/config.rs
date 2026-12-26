@@ -9,13 +9,21 @@ pub struct Cli {
     #[arg(long, default_value = "127.0.0.1:10808")]
     pub bind: String,
 
-    /// Tunnel protocol: wg, alfred (encrypted TCP anti-DPI), masque, or auto
+    /// Tunnel protocol: wg, alfred (encrypted TCP anti-DPI), sni-mirage (experimental TLS SNI proxy), masque, or auto
     #[arg(long, default_value = "auto")]
     pub protocol: String,
 
     /// Base64 X25519 server public key (required for --protocol alfred)
     #[arg(long)]
     pub server_pubkey: Option<String>,
+
+    /// Experimental SniMirage decoy SNI hostname for TCP/TLS ClientHello evasion (no root)
+    #[arg(long)]
+    pub sni_mirage_host: Option<String>,
+
+    /// Experimental SniMirage low IP_TTL used on the decoy ClientHello packet (default 6)
+    #[arg(long, default_value_t = 6)]
+    pub sni_mirage_ttl: u8,
 
     /// Endpoint scan mode: turbo or balanced
     #[arg(long, default_value = "turbo")]
