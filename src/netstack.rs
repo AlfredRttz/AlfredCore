@@ -11,10 +11,11 @@ use std::str::FromStr;
 use std::time::{Duration, Instant as StdInstant};
 use tokio::sync::{mpsc, oneshot};
 
-const TCP_BUF_SIZE: usize = 65535;
-const UDP_BUF_BYTES: usize = 32768;
-const UDP_BUF_SLOTS: usize = 32;
-const RECV_CHUNK: usize = 16384;
+const TCP_RX_BUF_SIZE: usize = 524_288; // 512 KB (enables window scaling for high-BDP WARP+Psiphon throughput)
+const TCP_TX_BUF_SIZE: usize = 262_144; // 256 KB
+const UDP_BUF_BYTES: usize = 65_536;
+const UDP_BUF_SLOTS: usize = 64;
+const RECV_CHUNK: usize = 65_536;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -413,7 +414,7 @@ fn pump_udp_relays(
 }
 
 fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
-    let mut recv_buf = [0u8; RECV_CHUNK];
+    let mut recv_buf = vec![0u8; RECV_CHUNK];
     bridges.retain_mut(|b| {
         let sock = sockets.get_mut::<TcpSocket>(b.handle);
         let state = sock.state();
@@ -425,8 +426,8 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
         }
 
         if b.reply.is_some() && matches!(state, TcpState::Established | TcpState::CloseWait) {
-            let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(128);
-            let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(128);
+            let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(256);
+            let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(256);
             b.from_client = Some(rx_in);
             b.to_client = Some(tx_out);
             if let Some(reply) = b.reply.take() {
@@ -447,7 +448,7 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
         }
 
         if let Some(ref mut rx_in) = b.from_client {
-            while b.pending_tx.len() < TCP_BUF_SIZE {
+            while b.pending_tx.len() < TCP_TX_BUF_SIZE {
                 match rx_in.try_recv() {
                     Ok(chunk) => b.pending_tx.extend(chunk),
                     Err(mpsc::error::TryRecvError::Empty) => break,
@@ -554,7 +555,7 @@ pub async fn run_stack_loop(
     let mut dns_entries: Vec<DnsEntry> = Vec::new();
     let mut next_ephemeral: u16 = 40000;
     let mut next_tx_id: u16 = 1;
-    let mut tick = tokio::time::interval(Duration::from_millis(12));
+    let mut tick = tokio::time::interval(Duration::from_millis(4));
 
     eprintln!(
         "[alfredcore/netstack] smoltcp dual-stack bridge ready (ipv4={ipv4}/32, ipv6={}, mtu={clamped_mtu})",
@@ -570,8 +571,8 @@ pub async fn run_stack_loop(
                             let _ = reply.send(Err(anyhow!("IPv6 not configured on WARP interface")));
                             continue;
                         }
-                        let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
-                        let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+                        let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]);
+                        let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]);
                         let mut sock = TcpSocket::new(rx_buf, tx_buf);
                         sock.set_timeout(Some(SmolDuration::from_secs(60)));
                         sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
@@ -610,8 +611,8 @@ pub async fn run_stack_loop(
                             let _ = reply.send(Err(anyhow!("smoltcp UDP relay bind failed: {err:?}")));
                             continue;
                         }
-                        let (tx_in, rx_in) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(128);
-                        let (tx_out, rx_out) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(128);
+                        let (tx_in, rx_in) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(256);
+                        let (tx_out, rx_out) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(256);
                         let handle = sockets.add(sock);
                         if reply.send(Ok(TunnelUdpSocket { tx: tx_in, rx: rx_out })).is_err() {
                             sockets.remove(handle);
@@ -666,7 +667,7 @@ pub async fn run_stack_loop(
             }
             Some(pkt) = rx_from_wg.recv() => {
                 device.push_rx(pkt);
-                for _ in 0..64 {
+                for _ in 0..128 {
                     match rx_from_wg.try_recv() {
                         Ok(more) => device.push_rx(more),
                         Err(_) => break,

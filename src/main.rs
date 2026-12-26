@@ -263,9 +263,9 @@ async fn main() -> Result<()> {
 
     // 6. WireGuard (boringtun) UDP + dual-stack smoltcp TCP/UDP/DNS bridge
     let id = warp_identity.ok_or_else(|| anyhow!("missing WARP identity"))?;
-    let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-    let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-    let (req_tx, req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(192);
+    let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+    let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+    let (req_tx, req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(256);
     let ipv4 = id.ipv4.clone();
     let allow_v6 = !cli.ip.eq_ignore_ascii_case("v4") && !id.ipv6.trim().is_empty();
     let ipv6 = if allow_v6 { Some(id.ipv6.clone()) } else { None };

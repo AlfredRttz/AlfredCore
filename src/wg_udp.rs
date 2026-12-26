@@ -308,24 +308,29 @@ async fn run_established(
     loop {
         tokio::select! {
             maybe_pkt = tx_from_stack.recv() => {
-                let Some(ip_pkt) = maybe_pkt else {
+                let Some(first_pkt) = maybe_pkt else {
                     return SessionEnd::Stopped;
                 };
                 last_tx_data = Some(Instant::now());
-                match w.tunn.encapsulate(&ip_pkt, &mut dst) {
-                    TunnResult::WriteToNetwork(pkt) => {
-                        let mut out = pkt.to_vec();
-                        apply_reserved(&mut out, identity.reserved);
-                        if let Err(err) = w.socket.send(&out).await {
-                            if matches!(err.kind(), ErrorKind::NetworkUnreachable | ErrorKind::ConnectionRefused) {
-                                return SessionEnd::Reconnect("UDP path unreachable");
+                let mut cur = Some(first_pkt);
+                for _ in 0..32 {
+                    let Some(ip_pkt) = cur.take() else { break; };
+                    match w.tunn.encapsulate(&ip_pkt, &mut dst) {
+                        TunnResult::WriteToNetwork(pkt) => {
+                            let mut out = pkt.to_vec();
+                            apply_reserved(&mut out, identity.reserved);
+                            if let Err(err) = w.socket.send(&out).await {
+                                if matches!(err.kind(), ErrorKind::NetworkUnreachable | ErrorKind::ConnectionRefused) {
+                                    return SessionEnd::Reconnect("UDP path unreachable");
+                                }
                             }
                         }
+                        TunnResult::Err(err) => {
+                            eprintln!("[alfredcore/wg] encap error: {err:?}");
+                        }
+                        _ => {}
                     }
-                    TunnResult::Err(err) => {
-                        eprintln!("[alfredcore/wg] encap error: {err:?}");
-                    }
-                    _ => {}
+                    cur = tx_from_stack.try_recv().ok();
                 }
             }
             _ = timer.tick() => {
@@ -352,40 +357,51 @@ async fn run_established(
             }
             res = w.socket.recv(&mut recv_buf) => {
                 match res {
-                    Ok(n) if n > 0 => {
+                    Ok(first_n) if first_n > 0 => {
                         consecutive_udp_errs = 0;
-                        let pkt = &mut recv_buf[..n];
-                        strip_reserved(pkt);
-                        match w.tunn.decapsulate(None, pkt, &mut dst) {
-                            TunnResult::WriteToNetwork(reply) => {
-                                last_rx = Instant::now();
-                                let mut out = reply.to_vec();
-                                apply_reserved(&mut out, identity.reserved);
-                                let _ = w.socket.send(&out).await;
-                                while let TunnResult::WriteToNetwork(q) = w.tunn.decapsulate(None, &[], &mut dst) {
-                                    let mut qout = q.to_vec();
-                                    apply_reserved(&mut qout, identity.reserved);
-                                    let _ = w.socket.send(&qout).await;
+                        let mut batch_n = Some(first_n);
+                        for _ in 0..32 {
+                            let Some(n) = batch_n.take() else { break; };
+                            if n > 0 {
+                                let pkt = &mut recv_buf[..n];
+                                strip_reserved(pkt);
+                                match w.tunn.decapsulate(None, pkt, &mut dst) {
+                                    TunnResult::WriteToNetwork(reply) => {
+                                        last_rx = Instant::now();
+                                        let mut out = reply.to_vec();
+                                        apply_reserved(&mut out, identity.reserved);
+                                        let _ = w.socket.send(&out).await;
+                                        while let TunnResult::WriteToNetwork(q) = w.tunn.decapsulate(None, &[], &mut dst) {
+                                            let mut qout = q.to_vec();
+                                            apply_reserved(&mut qout, identity.reserved);
+                                            let _ = w.socket.send(&qout).await;
+                                        }
+                                    }
+                                    TunnResult::WriteToTunnelV4(ip_pkt, _)
+                                    | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
+                                        last_rx = Instant::now();
+                                        match rx_to_stack.try_send(ip_pkt.to_vec()) {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                eprintln!("[alfredcore/wg] warning: netstack RX queue full");
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                return SessionEnd::Stopped;
+                                            }
+                                        }
+                                    }
+                                    TunnResult::Done => {
+                                        last_rx = Instant::now();
+                                    }
+                                    TunnResult::Err(err) => {
+                                        eprintln!("[alfredcore/wg] decap error: {err:?}");
+                                    }
                                 }
                             }
-                            TunnResult::WriteToTunnelV4(ip_pkt, _)
-                            | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
-                                last_rx = Instant::now();
-                                match rx_to_stack.try_send(ip_pkt.to_vec()) {
-                                    Ok(()) => {}
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        eprintln!("[alfredcore/wg] warning: netstack RX queue full");
-                                    }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                                        return SessionEnd::Stopped;
-                                    }
-                                }
-                            }
-                            TunnResult::Done => {
-                                last_rx = Instant::now();
-                            }
-                            TunnResult::Err(err) => {
-                                eprintln!("[alfredcore/wg] decap error: {err:?}");
+                            match w.socket.try_recv(&mut recv_buf) {
+                                Ok(next_n) => batch_n = Some(next_n),
+                                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                                Err(_) => break,
                             }
                         }
                     }

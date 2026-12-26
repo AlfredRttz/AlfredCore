@@ -406,7 +406,7 @@ async fn handle_client(mut client: TcpStream, mode: UpstreamMode) -> Result<()> 
             let tx_to_tunnel = stream.tx;
 
             let c2t = tokio::spawn(async move {
-                let mut buf = [0u8; 16384];
+                let mut buf = vec![0u8; 65536];
                 loop {
                     match cr.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
