@@ -1416,8 +1416,9 @@ mod tests {
 
     #[test]
     fn unaddressable_udp_packet_does_not_wedge_relay() {
+        let mut dev = TunnelDevice::new(1280);
+        let (mut iface, _) = create_interface(&mut dev, "172.16.0.2/32", None).unwrap();
         let mut sockets = SocketSet::new(vec![]);
-        let wake = Arc::new(Notify::new());
         let (tx_in, rx_in) = mpsc::channel(16);
         let (tx_out, _rx_out) = mpsc::channel(16);
         let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 8], vec![0u8; 4096]);
@@ -1437,7 +1438,6 @@ mod tests {
             dropped_tx: 0,
             last_warn: None,
         }];
-        let _ = wake;
         tx_in.try_send((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1234, b"bad".to_vec())).unwrap();
         tx_in.try_send((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53, b"ok".to_vec())).unwrap();
         let mut raw_frags = VecDeque::new();
@@ -1454,6 +1454,8 @@ mod tests {
             &mut v6_id,
         );
         assert!(relays[0].pending_tx.is_empty());
-        assert_eq!(relays[0].dropped_tx, 1);
+        assert!(relays[0].last_warn.is_some());
+        let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);
+        assert_eq!(dev.tx_queue.len(), 1);
     }
 }
