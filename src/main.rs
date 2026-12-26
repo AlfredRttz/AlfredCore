@@ -45,6 +45,12 @@ async fn main() -> Result<()> {
     let obfs = ObfsMode::parse(&cli.obfs);
     let mtu = cli.mtu.clamp(576, 1420);
     let dns_v4 = parse_dns_ipv4(cli.dns.as_deref());
+    let cached_ep: Option<SocketAddr> = state
+        .last_endpoint
+        .as_deref()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|a| a.port() != 443);
+
     eprintln!(
         "[alfredcore] v{} starting (protocol={}, scan={}, ip={}, obfs={:?}, mtu={}, dns={})",
         env!("CARGO_PKG_VERSION"),
@@ -61,7 +67,6 @@ async fn main() -> Result<()> {
     }
 
     // 0. Ensure WARP X25519 identity (load existing wg.json or register free Cloudflare WARP account).
-    // Also fetch/load identity in --scan-only so the scanner can send real WireGuard handshakes.
     let mut warp_identity: Option<Arc<warp::WarpIdentity>> = None;
     if !cli.psiphon_only {
         match warp::ensure_identity(&cli.work_dir).await {
@@ -89,64 +94,67 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // 1. Endpoint selection & real WireGuard handshake scan
+    // 1. Endpoint list selection (Happy Eyeballs races candidates directly at connect time; --scan-only probes them explicitly)
     let mut endpoint_list: Vec<SocketAddr> = Vec::new();
     if !cli.psiphon_only {
         if let Some(peer) = &cli.peer {
             match peer.parse::<SocketAddr>() {
                 Ok(addr) if addr.port() == 443 && !cli.protocol.eq_ignore_ascii_case("masque") => {
-                    eprintln!("[alfredcore] ignoring TCP-only pinned port 443 ({peer}) for WireGuard; running UDP scan");
+                    eprintln!("[alfredcore] ignoring TCP-only pinned port 443 ({peer}) for WireGuard; racing UDP endpoints");
                 }
                 Ok(addr) => {
-                    eprintln!("[alfredcore] using pinned endpoint: {addr} (with automatic fallback rotation)");
+                    eprintln!("[alfredcore] prioritizing pinned endpoint: {addr} (with Happy Eyeballs fallbacks)");
                     endpoint_list = scanner::merge_with_fallbacks(addr, &[]);
                     state.last_endpoint = Some(addr.to_string());
                     state.protocol = Some(cli.protocol.clone());
                     state.save(&cli.work_dir);
                 }
                 Err(err) => {
-                    eprintln!("[alfredcore] invalid --peer '{peer}' ({err}); running UDP scan");
+                    eprintln!("[alfredcore] invalid --peer '{peer}' ({err}); using Happy Eyeballs endpoints");
                 }
             }
         }
 
         if endpoint_list.is_empty() {
-            let timeout = if cli.scan.eq_ignore_ascii_case("turbo") {
-                Duration::from_millis(1500)
-            } else {
-                Duration::from_millis(2500)
-            };
-            let results = scanner::scan_endpoints(&cli.scan, timeout, 8, warp_identity.clone()).await;
-            if let Some(best) = results.first() {
-                if best.verified {
-                    eprintln!(
-                        "[alfredcore] best verified endpoint: {} ({} ms, {} reachable)",
-                        best.addr,
-                        best.latency_ms,
-                        results.len()
-                    );
+            if cli.scan_only {
+                let timeout = if cli.scan.eq_ignore_ascii_case("turbo") {
+                    Duration::from_millis(1400)
                 } else {
-                    eprintln!(
-                        "[alfredcore] no endpoint answered scan probe; will rotate {} fallback endpoints starting with {}",
-                        results.len(),
-                        best.addr
-                    );
-                }
-                endpoint_list = scanner::merge_with_fallbacks(best.addr, &results);
-                state.last_endpoint = Some(best.addr.to_string());
-                state.last_latency_ms = Some(best.latency_ms);
-                state.protocol = Some(cli.protocol.clone());
-                state.save(&cli.work_dir);
-                if cli.scan_only {
+                    Duration::from_millis(2400)
+                };
+                let results = scanner::scan_endpoints(&cli.scan, timeout, 8, warp_identity.clone(), cached_ep).await;
+                if let Some(best) = results.first() {
+                    if best.verified {
+                        eprintln!(
+                            "[alfredcore] best verified endpoint: {} ({} ms, {} reachable)",
+                            best.addr,
+                            best.latency_ms,
+                            results.len()
+                        );
+                    } else {
+                        eprintln!(
+                            "[alfredcore] no endpoint answered scan probe; fallback {}",
+                            best.addr
+                        );
+                    }
+                    state.last_endpoint = Some(best.addr.to_string());
+                    state.last_latency_ms = Some(best.latency_ms);
+                    state.protocol = Some(cli.protocol.clone());
+                    state.save(&cli.work_dir);
                     println!("{}", best.addr);
                     return Ok(());
-                }
-            } else {
-                eprintln!("[alfredcore] scan found no endpoints");
-                if cli.scan_only {
+                } else {
+                    eprintln!("[alfredcore] scan found no endpoints");
                     std::process::exit(1);
                 }
-                return Err(anyhow!("no WARP UDP endpoints available"));
+            } else {
+                // On connect, start racing immediately with cached_ep + diverse Cloudflare UDP endpoints (no extra scan delay!).
+                endpoint_list = scanner::build_candidates(&cli.scan, cached_ep);
+                eprintln!(
+                    "[alfredcore] prepared {} UDP candidates for Happy Eyeballs racing (cached={})",
+                    endpoint_list.len(),
+                    cached_ep.map(|a| a.to_string()).unwrap_or_else(|| "none".into())
+                );
             }
         }
     }
@@ -176,7 +184,7 @@ async fn main() -> Result<()> {
 
     let bind_addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
 
-    // 3. Chain mode (AlfredCore SOCKS5 -> Psiphon UpstreamProxyURL)
+    // 3. Chain mode (AlfredCore SOCKS5 TCP+UDP on --bind, Psiphon TCP on --psiphon-bind)
     let mut psiphon_child = if cli.psiphon {
         let pbind = cli.psiphon_bind.as_deref().unwrap_or("127.0.0.1:10808");
         let paddr: SocketAddr = pbind.parse().context("invalid --psiphon-bind address")?;
@@ -201,15 +209,17 @@ async fn main() -> Result<()> {
         None
     };
 
-    // 3b. Spawn WireGuard (boringtun) UDP + smoltcp TCP/DNS bridge
+    // 3b. Spawn WireGuard (boringtun) UDP + smoltcp TCP/UDP/DNS bridge
     let id = warp_identity.ok_or_else(|| anyhow!("missing WARP identity"))?;
     let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-    let (req_tx, req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(128);
+    let (req_tx, req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(192);
     let ipv4 = id.ipv4.clone();
+    let work_dir = cli.work_dir.clone();
+    let protocol = cli.protocol.clone();
 
     let mut wg_task = tokio::spawn(async move {
-        if let Err(err) = wg_udp::run_udp_session(id, endpoint_list, obfs, 20, rx_stack_to_wg, tx_wg_to_stack).await {
+        if let Err(err) = wg_udp::run_udp_session(id, endpoint_list, obfs, work_dir, protocol, rx_stack_to_wg, tx_wg_to_stack).await {
             eprintln!("[alfredcore/wg] session stopped: {err:#}");
         }
     });
@@ -219,7 +229,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    // 4. Run local SOCKS5 listener and monitor child processes & tunnel tasks
+    // 4. Run local SOCKS5 (TCP+UDP) listener and monitor child processes & tunnel tasks
     let exit_code: Result<()> = tokio::select! {
         res = socks5::serve(&cli.bind, Some(req_tx), dns_v4) => {
             if let Err(ref err) = res {

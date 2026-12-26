@@ -18,7 +18,7 @@ impl ObfsMode {
             "junk" => Self::Junk,
             "pad" | "padding" => Self::Pad,
             "quic" | "mimic-quic" | "mimic_quic" => Self::MimicQuic,
-            "full" | "max" => Self::Full,
+            "full" | "max" | "stealth" => Self::Full,
             _ => Self::Auto,
         }
     }
@@ -34,6 +34,29 @@ impl ObfsMode {
     pub fn uses_quic_mimic(self) -> bool {
         matches!(self, Self::MimicQuic | Self::Full)
     }
+}
+
+/// Decoy profile used for standards-compatible pre-handshake UDP bursts against WireGuard peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoyKind {
+    Random,
+    QuicLike,
+    DtlsLike,
+}
+
+/// Generate a random duration in `[min_ms, max_ms]` milliseconds to break fixed packet timing signatures.
+pub fn random_jitter_ms(min_ms: u64, max_ms: u64) -> u64 {
+    let low = min_ms.min(max_ms);
+    let high = max_ms.max(low);
+    if high == low {
+        return low;
+    }
+    low + (OsRng.next_u64() % (high - low + 1))
+}
+
+/// Pick a slightly randomized keepalive interval in `[min_secs, max_secs]` to avoid periodic fingerprints.
+pub fn random_keepalive_secs(min_secs: u16, max_secs: u16) -> u16 {
+    random_jitter_ms(min_secs as u64, max_secs as u64) as u16
 }
 
 /// Generate a burst of random pre-handshake junk packets (AmneziaWG-style)
@@ -54,6 +77,38 @@ pub fn build_junk_burst(count: usize, min_len: usize, max_len: usize) -> Vec<Vec
         burst.push(buf);
     }
     burst
+}
+
+/// Build a stealth decoy burst shaped like random entropy, QUIC short-header, or DTLS app-data.
+/// Never emits WireGuard message type bytes `1..=4` so standard peers silently discard decoys.
+pub fn build_decoy_burst(kind: DecoyKind, count: usize) -> Vec<Vec<u8>> {
+    match kind {
+        DecoyKind::Random => build_junk_burst(count, 28, 120),
+        DecoyKind::QuicLike => {
+            let mut token = [0u8; 4];
+            OsRng.fill_bytes(&mut token);
+            (0..count)
+                .map(|_| {
+                    let inner_len = 32 + ((OsRng.next_u64() % 80) as usize);
+                    let mut inner = vec![0u8; inner_len];
+                    OsRng.fill_bytes(&mut inner);
+                    wrap_quic_mimic(&inner, token)
+                })
+                .collect()
+        }
+        DecoyKind::DtlsLike => (0..count)
+            .map(|_| {
+                let total_len = 40 + ((OsRng.next_u64() % 88) as usize);
+                let mut buf = vec![0u8; total_len];
+                OsRng.fill_bytes(&mut buf);
+                // DTLS 1.2 Application Data header (0x17, 0xFE, 0xFD) — non-WG, looks like VoIP/WebRTC DTLS.
+                buf[0] = 0x17;
+                buf[1] = 0xFE;
+                buf[2] = 0xFD;
+                buf
+            })
+            .collect(),
+    }
 }
 
 /// Pad a frame with a 2-byte big-endian original length header + random tail bytes.
@@ -144,6 +199,27 @@ mod tests {
         for p in burst {
             assert!((32..=96).contains(&p.len()));
             assert!(p[0] > 4);
+        }
+    }
+
+    #[test]
+    fn decoy_bursts_match_profiles_and_avoid_wg_types() {
+        for kind in [DecoyKind::Random, DecoyKind::QuicLike, DecoyKind::DtlsLike] {
+            let burst = build_decoy_burst(kind, 4);
+            assert_eq!(burst.len(), 4);
+            assert!(burst.iter().all(|p| p.len() >= 28 && p[0] > 4));
+        }
+        let dtls = build_decoy_burst(DecoyKind::DtlsLike, 1);
+        assert_eq!(&dtls[0][..3], &[0x17, 0xFE, 0xFD]);
+    }
+
+    #[test]
+    fn jitter_and_keepalive_stay_in_bounds() {
+        for _ in 0..16 {
+            let j = random_jitter_ms(5, 25);
+            assert!((5..=25).contains(&j));
+            let k = random_keepalive_secs(15, 22);
+            assert!((15..=22).contains(&k));
         }
     }
 

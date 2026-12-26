@@ -12,8 +12,11 @@ use std::time::{Duration, Instant as StdInstant};
 use tokio::sync::{mpsc, oneshot};
 
 const TCP_BUF_SIZE: usize = 65535;
+const UDP_BUF_BYTES: usize = 32768;
+const UDP_BUF_SLOTS: usize = 32;
 const RECV_CHUNK: usize = 16384;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Bidirectional byte stream backed by a `smoltcp` TCP socket inside the WireGuard tunnel.
 pub struct TunnelStream {
@@ -21,12 +24,21 @@ pub struct TunnelStream {
     pub rx: mpsc::Receiver<Vec<u8>>,
 }
 
-/// Request from the SOCKS5 listener asking `netstack` to open a TCP connection or resolve DNS through WireGuard.
+/// Bidirectional datagram socket backed by a `smoltcp` UDP socket inside the WireGuard tunnel.
+pub struct TunnelUdpSocket {
+    pub tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
+    pub rx: mpsc::Receiver<(Ipv4Addr, u16, Vec<u8>)>,
+}
+
+/// Request from the SOCKS5 listener asking `netstack` to open TCP, open UDP, or resolve DNS through WireGuard.
 pub enum TunnelRequest {
     DialTcp {
         target: Ipv4Addr,
         port: u16,
         reply: oneshot::Sender<Result<TunnelStream>>,
+    },
+    OpenUdp {
+        reply: oneshot::Sender<Result<TunnelUdpSocket>>,
     },
     ResolveA {
         domain: String,
@@ -43,6 +55,15 @@ struct BridgeEntry {
     pending_tx: VecDeque<u8>,
     pending_rx: Option<Vec<u8>>,
     client_closed: bool,
+}
+
+struct UdpRelayEntry {
+    handle: SocketHandle,
+    from_client: mpsc::Receiver<(Ipv4Addr, u16, Vec<u8>)>,
+    to_client: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
+    pending_tx: VecDeque<(Ipv4Addr, u16, Vec<u8>)>,
+    pending_rx: Option<(Ipv4Addr, u16, Vec<u8>)>,
+    last_active: StdInstant,
 }
 
 struct DnsEntry {
@@ -129,7 +150,7 @@ pub fn create_interface(device: &mut TunnelDevice, ipv4_str: &str) -> Result<Int
     let ip = Ipv4Address::from_str(clean_ip)
         .map_err(|_| anyhow!("invalid WARP IPv4 address: {ipv4_str}"))?;
     let mut cfg = Config::new(HardwareAddress::Ip);
-    cfg.random_seed = 0xA1F2_ED07_0001_0001;
+    cfg.random_seed = 0xA1F2_ED08_0001_0001;
     let mut iface = Interface::new(cfg, device, Instant::now());
     iface.update_ip_addrs(|addrs| {
         let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip), 32));
@@ -258,6 +279,90 @@ fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>) {
                     return false;
                 }
             }
+        }
+        true
+    });
+}
+
+fn pump_udp_relays(sockets: &mut SocketSet<'_>, relays: &mut Vec<UdpRelayEntry>, max_payload: usize) {
+    relays.retain_mut(|u| {
+        if u.to_client.is_closed() || u.last_active.elapsed() >= UDP_IDLE_TIMEOUT {
+            sockets.remove(u.handle);
+            return false;
+        }
+
+        // Drain client -> pending_tx
+        let mut client_disconnected = false;
+        while u.pending_tx.len() < UDP_BUF_SLOTS {
+            match u.from_client.try_recv() {
+                Ok((dst_ip, dst_port, payload)) => {
+                    if payload.len() <= max_payload {
+                        u.pending_tx.push_back((dst_ip, dst_port, payload));
+                        u.last_active = StdInstant::now();
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    client_disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        let sock = sockets.get_mut::<UdpSocket>(u.handle);
+        while sock.can_send() {
+            let Some((dst_ip, dst_port, payload)) = u.pending_tx.pop_front() else {
+                break;
+            };
+            let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&dst_ip.octets())), dst_port);
+            if sock.send_slice(&payload, ep).is_err() {
+                u.pending_tx.push_front((dst_ip, dst_port, payload));
+                break;
+            }
+        }
+
+        // Flush any unsent incoming datagram first so we never lose media/VoIP packets.
+        let mut rx_closed = false;
+        if let Some(pending) = u.pending_rx.take() {
+            match u.to_client.try_send(pending) {
+                Ok(()) => u.last_active = StdInstant::now(),
+                Err(mpsc::error::TrySendError::Full(unsent)) => {
+                    u.pending_rx = Some(unsent);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    rx_closed = true;
+                }
+            }
+        }
+
+        while !rx_closed && u.pending_rx.is_none() && sock.can_recv() {
+            match sock.recv() {
+                Ok((data, meta)) => {
+                    if let IpAddress::Ipv4(src_v4) = meta.endpoint.addr {
+                        let b = src_v4.as_bytes();
+                        let src_ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                        let item = (src_ip, meta.endpoint.port, data.to_vec());
+                        u.last_active = StdInstant::now();
+                        match u.to_client.try_send(item) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(unsent)) => {
+                                u.pending_rx = Some(unsent);
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                rx_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        if rx_closed || (client_disconnected && u.pending_tx.is_empty()) {
+            sockets.remove(u.handle);
+            return false;
         }
         true
     });
@@ -395,7 +500,7 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
     });
 }
 
-/// Run the background `smoltcp` poll loop bridging `SOCKS5` TCP/DNS requests to `boringtun` UDP channels.
+/// Run the background `smoltcp` poll loop bridging `SOCKS5` TCP, UDP, and DNS requests to `boringtun`.
 pub async fn run_stack_loop(
     ipv4: String,
     mtu: usize,
@@ -403,16 +508,21 @@ pub async fn run_stack_loop(
     tx_to_wg: mpsc::Sender<Vec<u8>>,
     mut req_rx: mpsc::Receiver<TunnelRequest>,
 ) -> Result<()> {
-    let mut device = TunnelDevice::new(mtu);
+    let clamped_mtu = mtu.clamp(576, 1420);
+    let max_udp_payload = clamped_mtu.saturating_sub(28);
+    let mut device = TunnelDevice::new(clamped_mtu);
     let mut iface = create_interface(&mut device, &ipv4)?;
     let mut sockets = SocketSet::new(vec![]);
     let mut bridges: Vec<BridgeEntry> = Vec::new();
+    let mut udp_relays: Vec<UdpRelayEntry> = Vec::new();
     let mut dns_entries: Vec<DnsEntry> = Vec::new();
     let mut next_ephemeral: u16 = 40000;
     let mut next_tx_id: u16 = 1;
-    let mut tick = tokio::time::interval(Duration::from_millis(15));
+    let mut tick = tokio::time::interval(Duration::from_millis(12));
 
-    eprintln!("[alfredcore/netstack] smoltcp TCP+DNS bridge ready (ip={ipv4}/32, mtu={mtu})");
+    eprintln!(
+        "[alfredcore/netstack] smoltcp TCP+UDP+DNS bridge ready (ip={ipv4}/32, mtu={clamped_mtu}, max_udp={max_udp_payload})"
+    );
 
     loop {
         tokio::select! {
@@ -448,6 +558,32 @@ pub async fn run_stack_loop(
                                 let _ = reply.send(Err(anyhow!("smoltcp connect error: {err:?}")));
                             }
                         }
+                    }
+                    TunnelRequest::OpenUdp { reply } => {
+                        let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; UDP_BUF_SLOTS], vec![0u8; UDP_BUF_BYTES]);
+                        let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; UDP_BUF_SLOTS], vec![0u8; UDP_BUF_BYTES]);
+                        let mut sock = UdpSocket::new(rx_buf, tx_buf);
+                        let local_port = next_ephemeral;
+                        next_ephemeral = if next_ephemeral >= 60000 { 40000 } else { next_ephemeral + 1 };
+                        if let Err(err) = sock.bind(local_port) {
+                            let _ = reply.send(Err(anyhow!("smoltcp UDP relay bind failed: {err:?}")));
+                            continue;
+                        }
+                        let (tx_in, rx_in) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+                        let (tx_out, rx_out) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+                        let handle = sockets.add(sock);
+                        if reply.send(Ok(TunnelUdpSocket { tx: tx_in, rx: rx_out })).is_err() {
+                            sockets.remove(handle);
+                            continue;
+                        }
+                        udp_relays.push(UdpRelayEntry {
+                            handle,
+                            from_client: rx_in,
+                            to_client: tx_out,
+                            pending_tx: VecDeque::new(),
+                            pending_rx: None,
+                            last_active: StdInstant::now(),
+                        });
                     }
                     TunnelRequest::ResolveA { domain, dns_server, reply } => {
                         let tx_id = next_tx_id;
@@ -489,8 +625,7 @@ pub async fn run_stack_loop(
             }
             Some(pkt) = rx_from_wg.recv() => {
                 device.push_rx(pkt);
-                // Drain any additional packets already buffered to reduce poll overhead.
-                for _ in 0..32 {
+                for _ in 0..64 {
                     match rx_from_wg.try_recv() {
                         Ok(more) => device.push_rx(more),
                         Err(_) => break,
@@ -498,15 +633,18 @@ pub async fn run_stack_loop(
                 }
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 pump_dns(&mut sockets, &mut dns_entries);
+                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_payload);
                 pump_bridges(&mut sockets, &mut bridges);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 if !flush_tx(&mut device, &tx_to_wg).await {
                     return Ok(());
                 }
             }
-            _ = tick.tick(), if !bridges.is_empty() || !dns_entries.is_empty() => {
+            _ = tick.tick(), if !bridges.is_empty() || !dns_entries.is_empty() || !udp_relays.is_empty() => {
+                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_payload);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 pump_dns(&mut sockets, &mut dns_entries);
+                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_payload);
                 pump_bridges(&mut sockets, &mut bridges);
                 if !flush_tx(&mut device, &tx_to_wg).await {
                     return Ok(());
@@ -535,18 +673,17 @@ mod tests {
     fn dns_query_and_compressed_response_roundtrip() {
         let q = build_dns_query_a(0x1234, "example.com").unwrap();
         assert_eq!(&q[0..2], &[0x12, 0x34]);
-        // Craft response: header + question + compressed A answer (1.2.3.4)
         let mut resp = q.clone();
         resp[2] = 0x81;
         resp[3] = 0x80;
         resp[6] = 0x00;
-        resp[7] = 0x01; // ANCOUNT=1
+        resp[7] = 0x01;
         resp.extend_from_slice(&[
-            0xC0, 0x0C, // name pointer to offset 12
-            0x00, 0x01, // A
-            0x00, 0x01, // IN
-            0x00, 0x00, 0x00, 0x3C, // TTL
-            0x00, 0x04, // RDLENGTH
+            0xC0, 0x0C,
+            0x00, 0x01,
+            0x00, 0x01,
+            0x00, 0x00, 0x00, 0x3C,
+            0x00, 0x04,
             1, 2, 3, 4,
         ]);
         assert_eq!(parse_dns_response_a(&resp, 0x1234), Some(Ipv4Addr::new(1, 2, 3, 4)));
