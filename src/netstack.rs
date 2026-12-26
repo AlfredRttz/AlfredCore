@@ -4,9 +4,9 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::socket::udp::{PacketBuffer as UdpPacketBuffer, PacketMetadata, Socket as UdpSocket};
 use smoltcp::time::{Duration as SmolDuration, Instant};
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
 use std::collections::VecDeque;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::time::{Duration, Instant as StdInstant};
 use tokio::sync::{mpsc, oneshot};
@@ -24,16 +24,16 @@ pub struct TunnelStream {
     pub rx: mpsc::Receiver<Vec<u8>>,
 }
 
-/// Bidirectional datagram socket backed by a `smoltcp` UDP socket inside the WireGuard tunnel.
+/// Bidirectional datagram socket backed by a `smoltcp` UDP socket inside the WireGuard tunnel (IPv4 + IPv6).
 pub struct TunnelUdpSocket {
-    pub tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
-    pub rx: mpsc::Receiver<(Ipv4Addr, u16, Vec<u8>)>,
+    pub tx: mpsc::Sender<(IpAddr, u16, Vec<u8>)>,
+    pub rx: mpsc::Receiver<(IpAddr, u16, Vec<u8>)>,
 }
 
 /// Request from the SOCKS5 listener asking `netstack` to open TCP, open UDP, or resolve DNS through WireGuard.
 pub enum TunnelRequest {
     DialTcp {
-        target: Ipv4Addr,
+        target: IpAddr,
         port: u16,
         reply: oneshot::Sender<Result<TunnelStream>>,
     },
@@ -59,10 +59,10 @@ struct BridgeEntry {
 
 struct UdpRelayEntry {
     handle: SocketHandle,
-    from_client: mpsc::Receiver<(Ipv4Addr, u16, Vec<u8>)>,
-    to_client: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
-    pending_tx: VecDeque<(Ipv4Addr, u16, Vec<u8>)>,
-    pending_rx: Option<(Ipv4Addr, u16, Vec<u8>)>,
+    from_client: mpsc::Receiver<(IpAddr, u16, Vec<u8>)>,
+    to_client: mpsc::Sender<(IpAddr, u16, Vec<u8>)>,
+    pending_tx: VecDeque<(IpAddr, u16, Vec<u8>)>,
+    pending_rx: Option<(IpAddr, u16, Vec<u8>)>,
     last_active: StdInstant,
 }
 
@@ -71,6 +71,27 @@ struct DnsEntry {
     tx_id: u16,
     sent_at: StdInstant,
     reply: Option<oneshot::Sender<Result<Ipv4Addr>>>,
+}
+
+fn to_smol_ip(ip: IpAddr) -> IpAddress {
+    match ip {
+        IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from_bytes(&v4.octets())),
+        IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from_bytes(&v6.octets())),
+    }
+}
+
+fn from_smol_ip(ip: IpAddress) -> IpAddr {
+    match ip {
+        IpAddress::Ipv4(v4) => {
+            let b = v4.as_bytes();
+            IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
+        }
+        IpAddress::Ipv6(v6) => {
+            let mut o = [0u8; 16];
+            o.copy_from_slice(v6.as_bytes());
+            IpAddr::V6(Ipv6Addr::from(o))
+        }
+    }
 }
 
 /// In-memory L3 (IP) virtual network device bridging `smoltcp` to `boringtun` WireGuard channels.
@@ -144,22 +165,40 @@ impl Device for TunnelDevice {
     }
 }
 
-/// Build a `smoltcp` IPv4 interface bound to the Cloudflare WARP client IP (default `172.16.0.2/32`).
-pub fn create_interface(device: &mut TunnelDevice, ipv4_str: &str) -> Result<Interface> {
-    let clean_ip = ipv4_str.split('/').next().unwrap_or(ipv4_str).trim();
-    let ip = Ipv4Address::from_str(clean_ip)
+/// Build a dual-stack (IPv4 + optional IPv6) `smoltcp` interface bound to Cloudflare WARP addresses.
+pub fn create_interface(
+    device: &mut TunnelDevice,
+    ipv4_str: &str,
+    ipv6_opt: Option<&str>,
+) -> Result<(Interface, bool)> {
+    let clean_v4 = ipv4_str.split('/').next().unwrap_or(ipv4_str).trim();
+    let ip4 = Ipv4Address::from_str(clean_v4)
         .map_err(|_| anyhow!("invalid WARP IPv4 address: {ipv4_str}"))?;
+
+    let ip6 = ipv6_opt
+        .map(|s| s.split('/').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| Ipv6Address::from_str(s).ok());
+
     let mut cfg = Config::new(HardwareAddress::Ip);
-    cfg.random_seed = 0xA1F2_ED08_0001_0001;
+    cfg.random_seed = 0xA1F2_ED09_0001_0001;
     let mut iface = Interface::new(cfg, device, Instant::now());
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip), 32));
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip4), 32));
+        if let Some(v6) = ip6 {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 128));
+        }
     });
     iface
         .routes_mut()
-        .add_default_ipv4_route(ip)
+        .add_default_ipv4_route(ip4)
         .map_err(|_| anyhow!("failed to install default IPv4 route"))?;
-    Ok(iface)
+    let has_v6 = if let Some(v6) = ip6 {
+        iface.routes_mut().add_default_ipv6_route(v6).is_ok()
+    } else {
+        false
+    };
+    Ok((iface, has_v6))
 }
 
 async fn flush_tx(device: &mut TunnelDevice, tx_to_wg: &mpsc::Sender<Vec<u8>>) -> bool {
@@ -284,19 +323,28 @@ fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>) {
     });
 }
 
-fn pump_udp_relays(sockets: &mut SocketSet<'_>, relays: &mut Vec<UdpRelayEntry>, max_payload: usize) {
+fn pump_udp_relays(
+    sockets: &mut SocketSet<'_>,
+    relays: &mut Vec<UdpRelayEntry>,
+    max_udp_v4: usize,
+    has_v6: bool,
+) {
+    let max_udp_v6 = max_udp_v4.saturating_sub(20); // IPv6 header is 40B vs 20B IPv4
     relays.retain_mut(|u| {
         if u.to_client.is_closed() || u.last_active.elapsed() >= UDP_IDLE_TIMEOUT {
             sockets.remove(u.handle);
             return false;
         }
 
-        // Drain client -> pending_tx
         let mut client_disconnected = false;
         while u.pending_tx.len() < UDP_BUF_SLOTS {
             match u.from_client.try_recv() {
                 Ok((dst_ip, dst_port, payload)) => {
-                    if payload.len() <= max_payload {
+                    let limit = if dst_ip.is_ipv6() { max_udp_v6 } else { max_udp_v4 };
+                    if dst_ip.is_ipv6() && !has_v6 {
+                        continue;
+                    }
+                    if payload.len() <= limit {
                         u.pending_tx.push_back((dst_ip, dst_port, payload));
                         u.last_active = StdInstant::now();
                     }
@@ -314,14 +362,13 @@ fn pump_udp_relays(sockets: &mut SocketSet<'_>, relays: &mut Vec<UdpRelayEntry>,
             let Some((dst_ip, dst_port, payload)) = u.pending_tx.pop_front() else {
                 break;
             };
-            let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&dst_ip.octets())), dst_port);
+            let ep = IpEndpoint::new(to_smol_ip(dst_ip), dst_port);
             if sock.send_slice(&payload, ep).is_err() {
                 u.pending_tx.push_front((dst_ip, dst_port, payload));
                 break;
             }
         }
 
-        // Flush any unsent incoming datagram first so we never lose media/VoIP packets.
         let mut rx_closed = false;
         if let Some(pending) = u.pending_rx.take() {
             match u.to_client.try_send(pending) {
@@ -338,21 +385,18 @@ fn pump_udp_relays(sockets: &mut SocketSet<'_>, relays: &mut Vec<UdpRelayEntry>,
         while !rx_closed && u.pending_rx.is_none() && sock.can_recv() {
             match sock.recv() {
                 Ok((data, meta)) => {
-                    if let IpAddress::Ipv4(src_v4) = meta.endpoint.addr {
-                        let b = src_v4.as_bytes();
-                        let src_ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-                        let item = (src_ip, meta.endpoint.port, data.to_vec());
-                        u.last_active = StdInstant::now();
-                        match u.to_client.try_send(item) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(unsent)) => {
-                                u.pending_rx = Some(unsent);
-                                break;
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                rx_closed = true;
-                                break;
-                            }
+                    let src_ip = from_smol_ip(meta.endpoint.addr);
+                    let item = (src_ip, meta.endpoint.port, data.to_vec());
+                    u.last_active = StdInstant::now();
+                    match u.to_client.try_send(item) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(unsent)) => {
+                            u.pending_rx = Some(unsent);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            rx_closed = true;
+                            break;
                         }
                     }
                 }
@@ -374,14 +418,12 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
         let sock = sockets.get_mut::<TcpSocket>(b.handle);
         let state = sock.state();
 
-        // Reap orphaned pending dials if SOCKS5 already timed out and dropped reply_rx.
         if b.reply.as_ref().is_some_and(|r| r.is_closed()) {
             sock.abort();
             sockets.remove(b.handle);
             return false;
         }
 
-        // Notify SOCKS5 caller once the TCP handshake completes (including fast CloseWait).
         if b.reply.is_some() && matches!(state, TcpState::Established | TcpState::CloseWait) {
             let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(128);
             let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(128);
@@ -396,7 +438,6 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             }
         }
 
-        // Fail caller if socket died before establishing.
         if b.reply.is_some() && matches!(state, TcpState::Closed) {
             if let Some(reply) = b.reply.take() {
                 let _ = reply.send(Err(anyhow!("tunnel TCP connection closed before establish")));
@@ -405,7 +446,6 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             return false;
         }
 
-        // Drain client -> smoltcp
         if let Some(ref mut rx_in) = b.from_client {
             while b.pending_tx.len() < TCP_BUF_SIZE {
                 match rx_in.try_recv() {
@@ -428,7 +468,6 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             sock.close();
         }
 
-        // If the client writer side disappeared completely, abort socket promptly.
         if b.to_client.as_ref().is_some_and(|tx| tx.is_closed()) {
             b.to_client = None;
             b.pending_rx = None;
@@ -437,7 +476,6 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             return false;
         }
 
-        // Flush any unsent chunk first so we never drop bytes returned by sock.recv_slice.
         let mut client_rx_closed = false;
         if let Some(ref tx_out) = b.to_client {
             if let Some(pending) = b.pending_rx.take() {
@@ -452,7 +490,6 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
                 }
             }
 
-            // Only read new bytes from smoltcp once pending_rx is empty.
             while !client_rx_closed && b.pending_rx.is_none() && sock.can_recv() {
                 match sock.recv_slice(&mut recv_buf) {
                     Ok(n) if n > 0 => {
@@ -481,7 +518,6 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             return false;
         }
 
-        // Close our half promptly when remote has sent FIN and we finished draining all buffered bytes.
         if state == TcpState::CloseWait
             && !sock.can_recv()
             && b.pending_rx.is_none()
@@ -491,7 +527,6 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             sock.close();
         }
 
-        // Reap finished sockets once pending_rx is also delivered.
         if matches!(state, TcpState::Closed) && b.reply.is_none() && b.pending_rx.is_none() {
             sockets.remove(b.handle);
             return false;
@@ -500,18 +535,19 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
     });
 }
 
-/// Run the background `smoltcp` poll loop bridging `SOCKS5` TCP, UDP, and DNS requests to `boringtun`.
+/// Run the background dual-stack `smoltcp` poll loop bridging `SOCKS5` TCP, UDP, and DNS to `boringtun`.
 pub async fn run_stack_loop(
     ipv4: String,
+    ipv6: Option<String>,
     mtu: usize,
     mut rx_from_wg: mpsc::Receiver<Vec<u8>>,
     tx_to_wg: mpsc::Sender<Vec<u8>>,
     mut req_rx: mpsc::Receiver<TunnelRequest>,
 ) -> Result<()> {
     let clamped_mtu = mtu.clamp(576, 1420);
-    let max_udp_payload = clamped_mtu.saturating_sub(28);
+    let max_udp_v4 = clamped_mtu.saturating_sub(28);
     let mut device = TunnelDevice::new(clamped_mtu);
-    let mut iface = create_interface(&mut device, &ipv4)?;
+    let (mut iface, has_v6) = create_interface(&mut device, &ipv4, ipv6.as_deref())?;
     let mut sockets = SocketSet::new(vec![]);
     let mut bridges: Vec<BridgeEntry> = Vec::new();
     let mut udp_relays: Vec<UdpRelayEntry> = Vec::new();
@@ -521,7 +557,8 @@ pub async fn run_stack_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(12));
 
     eprintln!(
-        "[alfredcore/netstack] smoltcp TCP+UDP+DNS bridge ready (ip={ipv4}/32, mtu={clamped_mtu}, max_udp={max_udp_payload})"
+        "[alfredcore/netstack] smoltcp dual-stack bridge ready (ipv4={ipv4}/32, ipv6={}, mtu={clamped_mtu})",
+        if has_v6 { ipv6.as_deref().unwrap_or("on") } else { "off" }
     );
 
     loop {
@@ -529,6 +566,10 @@ pub async fn run_stack_loop(
             Some(req) = req_rx.recv() => {
                 match req {
                     TunnelRequest::DialTcp { target, port, reply } => {
+                        if target.is_ipv6() && !has_v6 {
+                            let _ = reply.send(Err(anyhow!("IPv6 not configured on WARP interface")));
+                            continue;
+                        }
                         let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
                         let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
                         let mut sock = TcpSocket::new(rx_buf, tx_buf);
@@ -536,7 +577,7 @@ pub async fn run_stack_loop(
                         sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
                         let local_port = next_ephemeral;
                         next_ephemeral = if next_ephemeral >= 60000 { 40000 } else { next_ephemeral + 1 };
-                        let remote = (IpAddress::Ipv4(Ipv4Address::from_bytes(&target.octets())), port);
+                        let remote = (to_smol_ip(target), port);
                         match sock.connect(iface.context(), remote, local_port) {
                             Ok(()) => {
                                 let handle = sockets.add(sock);
@@ -569,8 +610,8 @@ pub async fn run_stack_loop(
                             let _ = reply.send(Err(anyhow!("smoltcp UDP relay bind failed: {err:?}")));
                             continue;
                         }
-                        let (tx_in, rx_in) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
-                        let (tx_out, rx_out) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+                        let (tx_in, rx_in) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(128);
+                        let (tx_out, rx_out) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(128);
                         let handle = sockets.add(sock);
                         if reply.send(Ok(TunnelUdpSocket { tx: tx_in, rx: rx_out })).is_err() {
                             sockets.remove(handle);
@@ -633,7 +674,7 @@ pub async fn run_stack_loop(
                 }
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 pump_dns(&mut sockets, &mut dns_entries);
-                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_payload);
+                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_v4, has_v6);
                 pump_bridges(&mut sockets, &mut bridges);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 if !flush_tx(&mut device, &tx_to_wg).await {
@@ -641,10 +682,10 @@ pub async fn run_stack_loop(
                 }
             }
             _ = tick.tick(), if !bridges.is_empty() || !dns_entries.is_empty() || !udp_relays.is_empty() => {
-                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_payload);
+                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_v4, has_v6);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 pump_dns(&mut sockets, &mut dns_entries);
-                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_payload);
+                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_v4, has_v6);
                 pump_bridges(&mut sockets, &mut bridges);
                 if !flush_tx(&mut device, &tx_to_wg).await {
                     return Ok(());
@@ -659,10 +700,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tunnel_device_queues_and_interface_init() {
+    fn dual_stack_interface_init() {
         let mut dev = TunnelDevice::new(1280);
-        let mut iface = create_interface(&mut dev, "172.16.0.2/32").unwrap();
+        let (mut iface, has_v6) =
+            create_interface(&mut dev, "172.16.0.2/32", Some("2606:4700:110:8a36::2/128")).unwrap();
         assert_eq!(iface.ipv4_addr(), Some(Ipv4Address::new(172, 16, 0, 2)));
+        assert!(has_v6);
         dev.push_rx(vec![0x45, 0x00, 0x00, 0x14]);
         let mut sockets = SocketSet::new(vec![]);
         let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);

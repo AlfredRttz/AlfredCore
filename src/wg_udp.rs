@@ -368,7 +368,8 @@ async fn run_established(
                                     let _ = w.socket.send(&qout).await;
                                 }
                             }
-                            TunnResult::WriteToTunnelV4(ip_pkt, _) => {
+                            TunnResult::WriteToTunnelV4(ip_pkt, _)
+                            | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
                                 last_rx = Instant::now();
                                 match rx_to_stack.try_send(ip_pkt.to_vec()) {
                                     Ok(()) => {}
@@ -380,7 +381,7 @@ async fn run_established(
                                     }
                                 }
                             }
-                            TunnResult::WriteToTunnelV6(_, _) | TunnResult::Done => {
+                            TunnResult::Done => {
                                 last_rx = Instant::now();
                             }
                             TunnResult::Err(err) => {

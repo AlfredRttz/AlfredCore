@@ -1,17 +1,13 @@
-mod config;
-mod crypto;
-mod netstack;
-mod obfuscate;
-mod psiphon;
-mod scanner;
-mod socks5;
-mod warp;
-mod wg_udp;
-
+use alfredcore::config::{Cli, CoreState};
+use alfredcore::netstack;
+use alfredcore::obfuscate::ObfsMode;
+use alfredcore::psiphon;
+use alfredcore::scanner;
+use alfredcore::socks5::{self, UpstreamMode};
+use alfredcore::warp;
+use alfredcore::wg_udp;
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use config::{Cli, CoreState};
-use obfuscate::ObfsMode;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,14 +62,73 @@ async fn main() -> Result<()> {
         return Err(anyhow!("cannot combine --psiphon and --psiphon-only"));
     }
 
-    // 0. Ensure WARP X25519 identity (load existing wg.json or register free Cloudflare WARP account).
+    // 1. Custom AlfredProto v1 encrypted anti-DPI TCP tunnel (works when UDP is completely blocked!)
+    if cli.protocol.eq_ignore_ascii_case("alfred") {
+        let peer = cli
+            .peer
+            .as_deref()
+            .ok_or_else(|| anyhow!("--protocol alfred requires --peer <VPS_IP:PORT>"))?;
+        let server_addr: SocketAddr = peer.parse().context("invalid --peer address for AlfredProto")?;
+        let server_pubkey = cli
+            .server_pubkey
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("--protocol alfred requires --server-pubkey <BASE64_KEY>"))?;
+
+        let bind_addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
+        let mut psiphon_child = if cli.psiphon {
+            let pbind = cli.psiphon_bind.as_deref().unwrap_or("127.0.0.1:10808");
+            let paddr: SocketAddr = pbind.parse().context("invalid --psiphon-bind address")?;
+            if paddr.port() == bind_addr.port() {
+                return Err(anyhow!("--bind and --psiphon-bind cannot share port {}", bind_addr.port()));
+            }
+            let upstream_url = format!("socks5://{}", cli.bind);
+            Some(psiphon::spawn_psiphon(
+                &cli.work_dir,
+                paddr.port(),
+                Some(&upstream_url),
+                cli.psiphon_region.as_deref(),
+                cli.psiphon_server_entries.as_deref(),
+                cli.dns.as_deref(),
+            )?)
+        } else {
+            None
+        };
+
+        let mode = UpstreamMode::AlfredProto {
+            server_addr,
+            server_pubkey: Arc::new(server_pubkey),
+        };
+        let exit_code: Result<()> = tokio::select! {
+            res = socks5::serve(&cli.bind, mode) => res,
+            status = async {
+                match psiphon_child.as_mut() {
+                    Some(child) => child.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => Err(anyhow!("Psiphon exited: {status:?}")),
+            _ = shutdown_signal() => {
+                eprintln!("[alfredcore] shutting down...");
+                Ok(())
+            }
+        };
+        if let Some(ref mut child) = psiphon_child {
+            let _ = child.kill().await;
+        }
+        return exit_code;
+    }
+
+    // 2. Ensure WARP X25519 identity
     let mut warp_identity: Option<Arc<warp::WarpIdentity>> = None;
     if !cli.psiphon_only {
         match warp::ensure_identity(&cli.work_dir).await {
             Ok(id) => {
                 eprintln!(
-                    "[alfredcore] identity ready: device={} ipv4={} reserved={:?}",
-                    id.device_id, id.ipv4, id.reserved
+                    "[alfredcore] identity ready: device={} ipv4={} ipv6={} reserved={:?}",
+                    id.device_id,
+                    id.ipv4,
+                    if id.ipv6.is_empty() { "none" } else { &id.ipv6 },
+                    id.reserved
                 );
                 if cli.show_keys {
                     println!("{}", serde_json::to_string_pretty(&id)?);
@@ -94,12 +149,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // 1. Endpoint list selection (Happy Eyeballs races candidates directly at connect time; --scan-only probes them explicitly)
+    // 3. Endpoint list selection / scan
     let mut endpoint_list: Vec<SocketAddr> = Vec::new();
     if !cli.psiphon_only {
+        if cli.protocol.eq_ignore_ascii_case("masque") {
+            eprintln!("[alfredcore] note: Cloudflare consumer MASQUE requires HTTP/3 + mTLS enrollment; using WARP WireGuard UDP (or use --protocol alfred for encrypted TCP)");
+        }
         if let Some(peer) = &cli.peer {
             match peer.parse::<SocketAddr>() {
-                Ok(addr) if addr.port() == 443 && !cli.protocol.eq_ignore_ascii_case("masque") => {
+                Ok(addr) if addr.port() == 443 => {
                     eprintln!("[alfredcore] ignoring TCP-only pinned port 443 ({peer}) for WireGuard; racing UDP endpoints");
                 }
                 Ok(addr) => {
@@ -127,15 +185,10 @@ async fn main() -> Result<()> {
                     if best.verified {
                         eprintln!(
                             "[alfredcore] best verified endpoint: {} ({} ms, {} reachable)",
-                            best.addr,
-                            best.latency_ms,
-                            results.len()
+                            best.addr, best.latency_ms, results.len()
                         );
                     } else {
-                        eprintln!(
-                            "[alfredcore] no endpoint answered scan probe; fallback {}",
-                            best.addr
-                        );
+                        eprintln!("[alfredcore] no endpoint answered scan probe; fallback {}", best.addr);
                     }
                     state.last_endpoint = Some(best.addr.to_string());
                     state.last_latency_ms = Some(best.latency_ms);
@@ -148,7 +201,6 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             } else {
-                // On connect, start racing immediately with cached_ep + diverse Cloudflare UDP endpoints (no extra scan delay!).
                 endpoint_list = scanner::build_candidates(&cli.scan, cached_ep);
                 eprintln!(
                     "[alfredcore] prepared {} UDP candidates for Happy Eyeballs racing (cached={})",
@@ -159,7 +211,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    // 2. Psiphon-only mode
+    // 4. Psiphon-only mode
     if cli.psiphon_only {
         let addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
         let mut child = psiphon::spawn_psiphon(
@@ -184,7 +236,7 @@ async fn main() -> Result<()> {
 
     let bind_addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
 
-    // 3. Chain mode (AlfredCore SOCKS5 TCP+UDP on --bind, Psiphon TCP on --psiphon-bind)
+    // 5. Chain mode (AlfredCore SOCKS5 TCP+UDP on --bind, Psiphon TCP on --psiphon-bind)
     let mut psiphon_child = if cli.psiphon {
         let pbind = cli.psiphon_bind.as_deref().unwrap_or("127.0.0.1:10808");
         let paddr: SocketAddr = pbind.parse().context("invalid --psiphon-bind address")?;
@@ -209,12 +261,14 @@ async fn main() -> Result<()> {
         None
     };
 
-    // 3b. Spawn WireGuard (boringtun) UDP + smoltcp TCP/UDP/DNS bridge
+    // 6. WireGuard (boringtun) UDP + dual-stack smoltcp TCP/UDP/DNS bridge
     let id = warp_identity.ok_or_else(|| anyhow!("missing WARP identity"))?;
     let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     let (req_tx, req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(192);
     let ipv4 = id.ipv4.clone();
+    let allow_v6 = !cli.ip.eq_ignore_ascii_case("v4") && !id.ipv6.trim().is_empty();
+    let ipv6 = if allow_v6 { Some(id.ipv6.clone()) } else { None };
     let work_dir = cli.work_dir.clone();
     let protocol = cli.protocol.clone();
 
@@ -224,14 +278,18 @@ async fn main() -> Result<()> {
         }
     });
     let mut stack_task = tokio::spawn(async move {
-        if let Err(err) = netstack::run_stack_loop(ipv4, mtu, rx_wg_to_stack, tx_stack_to_wg, req_rx).await {
+        if let Err(err) = netstack::run_stack_loop(ipv4, ipv6, mtu, rx_wg_to_stack, tx_stack_to_wg, req_rx).await {
             eprintln!("[alfredcore/netstack] stopped: {err:#}");
         }
     });
 
-    // 4. Run local SOCKS5 (TCP+UDP) listener and monitor child processes & tunnel tasks
+    let mode = UpstreamMode::WireGuard {
+        dialer: req_tx,
+        dns_server: dns_v4,
+        has_ipv6: allow_v6,
+    };
     let exit_code: Result<()> = tokio::select! {
-        res = socks5::serve(&cli.bind, Some(req_tx), dns_v4) => {
+        res = socks5::serve(&cli.bind, mode) => {
             if let Err(ref err) = res {
                 eprintln!("[alfredcore] listener error: {err:#}");
             }

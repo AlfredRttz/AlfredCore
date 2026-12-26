@@ -9,9 +9,13 @@ pub struct Cli {
     #[arg(long, default_value = "127.0.0.1:10808")]
     pub bind: String,
 
-    /// Tunnel protocol: wg, masque, or auto
+    /// Tunnel protocol: wg, alfred (encrypted TCP anti-DPI), masque, or auto
     #[arg(long, default_value = "auto")]
     pub protocol: String,
+
+    /// Base64 X25519 server public key (required for --protocol alfred)
+    #[arg(long)]
+    pub server_pubkey: Option<String>,
 
     /// Endpoint scan mode: turbo or balanced
     #[arg(long, default_value = "turbo")]

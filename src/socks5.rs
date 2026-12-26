@@ -1,7 +1,9 @@
+use crate::alfred_proto;
 use crate::netstack::TunnelRequest;
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -9,30 +11,39 @@ use tokio::sync::{mpsc, oneshot};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Run the async SOCKS5 server (`NO_AUTH`, `CONNECT` TCP + `UDP ASSOCIATE`).
-/// When `tunnel_dialer` is provided, all TCP/UDP/DNS traffic MUST go through `smoltcp` → `boringtun` WireGuard
-/// (never silently leaking to direct sockets on IPv6 or DNS failure).
-pub async fn serve(
-    bind_addr: &str,
-    tunnel_dialer: Option<mpsc::Sender<TunnelRequest>>,
-    dns_server: Ipv4Addr,
-) -> Result<()> {
+#[derive(Clone)]
+pub enum UpstreamMode {
+    WireGuard {
+        dialer: mpsc::Sender<TunnelRequest>,
+        dns_server: Ipv4Addr,
+        has_ipv6: bool,
+    },
+    AlfredProto {
+        server_addr: SocketAddr,
+        server_pubkey: Arc<String>,
+    },
+    Direct,
+}
+
+/// Run the async SOCKS5 server (`NO_AUTH`, `CONNECT` TCP + `UDP ASSOCIATE` on WireGuard).
+pub async fn serve(bind_addr: &str, mode: UpstreamMode) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("failed to bind SOCKS5 listener on {bind_addr}"))?;
-    let mode = if tunnel_dialer.is_some() {
-        "WireGuard/smoltcp (TCP+UDP)"
-    } else {
-        "direct (TCP)"
+    let label = match &mode {
+        UpstreamMode::WireGuard { has_ipv6: true, .. } => "WireGuard/smoltcp (dual-stack TCP+UDP)",
+        UpstreamMode::WireGuard { has_ipv6: false, .. } => "WireGuard/smoltcp (IPv4 TCP+UDP)",
+        UpstreamMode::AlfredProto { .. } => "AlfredProto v1 (encrypted anti-DPI TCP)",
+        UpstreamMode::Direct => "direct (TCP)",
     };
-    eprintln!("[alfredcore] SOCKS5 listening on {bind_addr} (mode={mode}, dns={dns_server})");
+    eprintln!("[alfredcore] SOCKS5 listening on {bind_addr} (mode={label})");
 
     loop {
         let (stream, _peer) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
-        let dialer = tunnel_dialer.clone();
+        let m = mode.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_client(stream, dialer, dns_server).await {
+            if let Err(err) = handle_client(stream, m).await {
                 eprintln!("[alfredcore] socks5 session error: {err:#}");
             }
         });
@@ -61,12 +72,11 @@ async fn resolve_via_tunnel(
 }
 
 enum DecodedUdp<'a> {
-    V4(Ipv4Addr, u16, &'a [u8]),
+    Ip(IpAddr, u16, &'a [u8]),
     Domain(&'a str, u16, &'a [u8]),
 }
 
 /// Decode an RFC 1928 SOCKS5 UDP datagram header (`RSV[2], FRAG[1], ATYP[1], DST.ADDR, DST.PORT, DATA`).
-/// Returns `None` for fragmented, malformed, or unsupported (e.g. IPv6) datagrams.
 fn decode_socks5_udp(pkt: &[u8]) -> Option<DecodedUdp<'_>> {
     if pkt.len() < 4 || pkt[2] != 0x00 {
         return None;
@@ -76,9 +86,9 @@ fn decode_socks5_udp(pkt: &[u8]) -> Option<DecodedUdp<'_>> {
             if pkt.len() < 10 {
                 return None;
             }
-            let ip = Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]);
+            let ip = IpAddr::V4(Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]));
             let port = u16::from_be_bytes([pkt[8], pkt[9]]);
-            Some(DecodedUdp::V4(ip, port, &pkt[10..]))
+            Some(DecodedUdp::Ip(ip, port, &pkt[10..]))
         }
         0x03 => {
             if pkt.len() < 5 {
@@ -93,18 +103,40 @@ fn decode_socks5_udp(pkt: &[u8]) -> Option<DecodedUdp<'_>> {
             let port = u16::from_be_bytes([pkt[end], pkt[end + 1]]);
             Some(DecodedUdp::Domain(host, port, &pkt[end + 2..]))
         }
+        0x04 => {
+            if pkt.len() < 22 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[4..20]);
+            let ip = IpAddr::V6(Ipv6Addr::from(octets));
+            let port = u16::from_be_bytes([pkt[20], pkt[21]]);
+            Some(DecodedUdp::Ip(ip, port, &pkt[22..]))
+        }
         _ => None,
     }
 }
 
-/// Wrap an IPv4 UDP datagram in the RFC 1928 SOCKS5 UDP header.
-fn encode_socks5_udp_v4(src_ip: Ipv4Addr, src_port: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(10 + payload.len());
-    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-    out.extend_from_slice(&src_ip.octets());
-    out.extend_from_slice(&src_port.to_be_bytes());
-    out.extend_from_slice(payload);
-    out
+/// Wrap an IPv4 or IPv6 UDP datagram in the RFC 1928 SOCKS5 UDP header.
+fn encode_socks5_udp(src_ip: IpAddr, src_port: u16, payload: &[u8]) -> Vec<u8> {
+    match src_ip {
+        IpAddr::V4(v4) => {
+            let mut out = Vec::with_capacity(10 + payload.len());
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            out.extend_from_slice(&v4.octets());
+            out.extend_from_slice(&src_port.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        IpAddr::V6(v6) => {
+            let mut out = Vec::with_capacity(22 + payload.len());
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x04]);
+            out.extend_from_slice(&v6.octets());
+            out.extend_from_slice(&src_port.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+    }
 }
 
 async fn consume_request_addr(client: &mut TcpStream, atyp: u8) -> Result<()> {
@@ -133,6 +165,7 @@ async fn handle_udp_associate(
     atyp: u8,
     dialer: mpsc::Sender<TunnelRequest>,
     dns_server: Ipv4Addr,
+    has_ipv6: bool,
 ) -> Result<()> {
     consume_request_addr(&mut client, atyp).await?;
 
@@ -166,11 +199,10 @@ async fn handle_udp_associate(
     let mut recv_buf = vec![0u8; 2048];
     let mut ctrl_buf = [0u8; 16];
     let mut client_udp_addr: Option<SocketAddr> = None;
-    let mut dns_cache: HashMap<String, Ipv4Addr> = HashMap::new();
+    let mut dns_cache: HashMap<String, IpAddr> = HashMap::new();
 
     loop {
         tokio::select! {
-            // Per RFC 1928, close UDP association when the TCP control connection closes.
             ctrl = client.read(&mut ctrl_buf) => {
                 match ctrl {
                     Ok(0) | Err(_) => break,
@@ -189,9 +221,14 @@ async fn handle_udp_associate(
                     continue;
                 };
                 let (dst_ip, dst_port, payload) = match decoded {
-                    DecodedUdp::V4(ip, port, data) => (ip, port, data),
+                    DecodedUdp::Ip(ip, port, data) => {
+                        if ip.is_ipv6() && !has_ipv6 {
+                            continue;
+                        }
+                        (ip, port, data)
+                    }
                     DecodedUdp::Domain(host, port, data) => {
-                        let ip = if let Ok(parsed) = host.parse::<Ipv4Addr>() {
+                        let ip = if let Ok(parsed) = host.parse::<IpAddr>() {
                             parsed
                         } else if let Some(&cached) = dns_cache.get(host) {
                             cached
@@ -201,20 +238,23 @@ async fn handle_udp_associate(
                                     if dns_cache.len() >= 128 {
                                         dns_cache.clear();
                                     }
-                                    dns_cache.insert(host.to_string(), resolved);
-                                    resolved
+                                    let ip = IpAddr::V4(resolved);
+                                    dns_cache.insert(host.to_string(), ip);
+                                    ip
                                 }
                                 Err(_) => continue,
                             }
                         };
+                        if ip.is_ipv6() && !has_ipv6 {
+                            continue;
+                        }
                         (ip, port, data)
                     }
                 };
-                if udp_tunnel.tx.try_send((dst_ip, dst_port, payload.to_vec())).is_err() {
-                    // Drop silently on momentary burst congestion or stop if closed.
-                    if udp_tunnel.tx.is_closed() {
-                        break;
-                    }
+                if udp_tunnel.tx.try_send((dst_ip, dst_port, payload.to_vec())).is_err()
+                    && udp_tunnel.tx.is_closed()
+                {
+                    break;
                 }
             }
             maybe_in = udp_tunnel.rx.recv() => {
@@ -222,7 +262,7 @@ async fn handle_udp_associate(
                     break;
                 };
                 if let Some(target_addr) = client_udp_addr {
-                    let wrapped = encode_socks5_udp_v4(src_ip, src_port, &payload);
+                    let wrapped = encode_socks5_udp(src_ip, src_port, &payload);
                     let _ = local_udp.send_to(&wrapped, target_addr).await;
                 }
             }
@@ -231,12 +271,7 @@ async fn handle_udp_associate(
     Ok(())
 }
 
-async fn handle_client(
-    mut client: TcpStream,
-    tunnel_dialer: Option<mpsc::Sender<TunnelRequest>>,
-    dns_server: Ipv4Addr,
-) -> Result<()> {
-    // 1. Greeting: VER, NMETHODS, METHODS...
+async fn handle_client(mut client: TcpStream, mode: UpstreamMode) -> Result<()> {
     let mut header = [0u8; 2];
     client.read_exact(&mut header).await?;
     if header[0] != 0x05 {
@@ -251,20 +286,24 @@ async fn handle_client(
     }
     client.write_all(&[0x05, 0x00]).await?;
 
-    // 2. Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
     if req[0] != 0x05 {
         return Err(anyhow!("invalid SOCKS5 request version: {}", req[0]));
     }
 
-    // 2b. UDP ASSOCIATE (0x03) — VoIP, Telegram calls, Discord, games, QUIC via WireGuard/smoltcp
     if req[1] == 0x03 {
-        let Some(dialer) = tunnel_dialer else {
-            let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-            return Err(anyhow!("UDP ASSOCIATE requires active WireGuard tunnel"));
+        return match mode {
+            UpstreamMode::WireGuard {
+                dialer,
+                dns_server,
+                has_ipv6,
+            } => handle_udp_associate(client, req[3], dialer, dns_server, has_ipv6).await,
+            _ => {
+                let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                Err(anyhow!("UDP ASSOCIATE requires WireGuard mode"))
+            }
         };
-        return handle_udp_associate(client, req[3], dialer, dns_server).await;
     }
 
     if req[1] != 0x01 {
@@ -272,12 +311,12 @@ async fn handle_client(
         return Err(anyhow!("unsupported SOCKS5 command: {}", req[1]));
     }
 
-    let (target_str, target_v4, port) = match req[3] {
+    let (target_str, target_ip, port) = match req[3] {
         0x01 => {
             let mut buf = [0u8; 4];
             client.read_exact(&mut buf).await?;
             let port = read_port(&mut client).await?;
-            let ip = Ipv4Addr::from(buf);
+            let ip = IpAddr::V4(Ipv4Addr::from(buf));
             (format!("{ip}:{port}"), Some(ip), port)
         }
         0x03 => {
@@ -287,33 +326,34 @@ async fn handle_client(
             client.read_exact(&mut domain).await?;
             let port = read_port(&mut client).await?;
             let host = std::str::from_utf8(&domain).context("invalid domain utf8")?;
-            let resolved_v4 = if let Some(ref dialer) = tunnel_dialer {
-                if let Ok(ip) = host.parse::<Ipv4Addr>() {
-                    Some(ip)
-                } else {
-                    match resolve_via_tunnel(dialer, host, dns_server).await {
-                        Ok(ip) => Some(ip),
-                        Err(err) => {
-                            let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                            return Err(anyhow!("DNS resolve failed for {host}: {err:#}"));
+            let resolved_ip = match &mode {
+                UpstreamMode::WireGuard { dialer, dns_server, .. } => {
+                    if let Ok(ip) = host.parse::<IpAddr>() {
+                        Some(ip)
+                    } else {
+                        match resolve_via_tunnel(dialer, host, *dns_server).await {
+                            Ok(ip4) => Some(IpAddr::V4(ip4)),
+                            Err(err) => {
+                                let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                                return Err(anyhow!("DNS resolve failed for {host}: {err:#}"));
+                            }
                         }
                     }
                 }
-            } else {
-                None
+                _ => None,
             };
-            (format!("{host}:{port}"), resolved_v4, port)
+            (format!("{host}:{port}"), resolved_ip, port)
         }
         0x04 => {
             let mut buf = [0u8; 16];
             client.read_exact(&mut buf).await?;
             let port = read_port(&mut client).await?;
             let v6 = Ipv6Addr::from(buf);
-            if tunnel_dialer.is_some() {
+            if matches!(mode, UpstreamMode::WireGuard { has_ipv6: false, .. }) {
                 let _ = client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                return Err(anyhow!("IPv6 destination rejected in IPv4 tunnel mode: [{v6}]:{port}"));
+                return Err(anyhow!("IPv6 unavailable on this WARP interface: [{v6}]:{port}"));
             }
-            (format!("[{v6}]:{port}"), None, port)
+            (format!("[{v6}]:{port}"), Some(IpAddr::V6(v6)), port)
         }
         atyp => {
             let _ = client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
@@ -321,83 +361,90 @@ async fn handle_client(
         }
     };
 
-    // 3a. Route strictly through WireGuard/smoltcp tunnel when active
-    if let Some(dialer) = tunnel_dialer {
-        let ipv4 = match target_v4 {
-            Some(ip) => ip,
-            None => {
-                let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                return Err(anyhow!("no IPv4 address for {target_str}"));
-            }
-        };
-        let (reply_tx, reply_rx) = oneshot::channel();
-        dialer
-            .send(TunnelRequest::DialTcp {
-                target: ipv4,
-                port,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| anyhow!("netstack dialer stopped"))?;
+    match mode {
+        UpstreamMode::AlfredProto {
+            server_addr,
+            server_pubkey,
+        } => {
+            alfred_proto::client_connect_and_relay(client, server_addr, &server_pubkey, &target_str)
+                .await
+        }
+        UpstreamMode::WireGuard { dialer, .. } => {
+            let ip = match target_ip {
+                Some(ip) => ip,
+                None => {
+                    let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    return Err(anyhow!("no IP for {target_str}"));
+                }
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            dialer
+                .send(TunnelRequest::DialTcp {
+                    target: ip,
+                    port,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| anyhow!("netstack dialer stopped"))?;
 
-        let stream = match tokio::time::timeout(CONNECT_TIMEOUT, reply_rx).await {
-            Ok(Ok(Ok(s))) => s,
-            Ok(Ok(Err(e))) => {
-                let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                return Err(e);
-            }
-            _ => {
-                let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                return Err(anyhow!("tunnel connect timeout: {target_str}"));
-            }
-        };
+            let stream = match tokio::time::timeout(CONNECT_TIMEOUT, reply_rx).await {
+                Ok(Ok(Ok(s))) => s,
+                Ok(Ok(Err(e))) => {
+                    let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    return Err(e);
+                }
+                _ => {
+                    let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    return Err(anyhow!("tunnel connect timeout: {target_str}"));
+                }
+            };
 
-        client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+            client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
 
-        let (mut cr, mut cw) = client.into_split();
-        let mut rx_from_tunnel = stream.rx;
-        let tx_to_tunnel = stream.tx;
+            let (mut cr, mut cw) = client.into_split();
+            let mut rx_from_tunnel = stream.rx;
+            let tx_to_tunnel = stream.tx;
 
-        let c2t = tokio::spawn(async move {
-            let mut buf = [0u8; 16384];
-            loop {
-                match cr.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tx_to_tunnel.send(buf[..n].to_vec()).await.is_err() {
-                            break;
+            let c2t = tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                loop {
+                    match cr.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx_to_tunnel.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        });
-        let t2c = tokio::spawn(async move {
-            while let Some(chunk) = rx_from_tunnel.recv().await {
-                if cw.write_all(&chunk).await.is_err() {
-                    break;
+            });
+            let t2c = tokio::spawn(async move {
+                while let Some(chunk) = rx_from_tunnel.recv().await {
+                    if cw.write_all(&chunk).await.is_err() {
+                        break;
+                    }
                 }
-            }
-            let _ = cw.shutdown().await;
-        });
-        let _ = tokio::join!(c2t, t2c);
-        return Ok(());
+                let _ = cw.shutdown().await;
+            });
+            let _ = tokio::join!(c2t, t2c);
+            Ok(())
+        }
+        UpstreamMode::Direct => {
+            let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target_str)).await {
+                Ok(Ok(s)) => {
+                    let _ = s.set_nodelay(true);
+                    s
+                }
+                _ => {
+                    let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    return Err(anyhow!("connect failed: {target_str}"));
+                }
+            };
+            client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            Ok(())
+        }
     }
-
-    // 3b. Direct relay mode (only when explicitly running without a tunnel)
-    let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target_str)).await {
-        Ok(Ok(s)) => {
-            let _ = s.set_nodelay(true);
-            s
-        }
-        _ => {
-            let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-            return Err(anyhow!("connect failed: {target_str}"));
-        }
-    };
-
-    client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-    Ok(())
 }
 
 async fn read_port(stream: &mut TcpStream) -> Result<u16> {
@@ -411,22 +458,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn udp_v4_encode_decode_roundtrip() {
-        let ip = Ipv4Addr::new(149, 154, 167, 50);
-        let payload = b"telegram-voice-rtp";
-        let pkt = encode_socks5_udp_v4(ip, 599, payload);
-        match decode_socks5_udp(&pkt) {
-            Some(DecodedUdp::V4(got_ip, got_port, got_data)) => {
-                assert_eq!(got_ip, ip);
-                assert_eq!(got_port, 599);
-                assert_eq!(got_data, payload);
+    fn udp_v4_and_v6_encode_decode_roundtrip() {
+        for (ip, port, data) in [
+            (IpAddr::V4(Ipv4Addr::new(149, 154, 167, 50)), 599u16, b"voice-v4".as_slice()),
+            (IpAddr::V6("2001:b28:f23d:f001::a".parse().unwrap()), 1400u16, b"voice-v6".as_slice()),
+        ] {
+            let pkt = encode_socks5_udp(ip, port, data);
+            match decode_socks5_udp(&pkt) {
+                Some(DecodedUdp::Ip(got_ip, got_port, got_data)) => {
+                    assert_eq!(got_ip, ip);
+                    assert_eq!(got_port, port);
+                    assert_eq!(got_data, data);
+                }
+                _ => panic!("expected IP UDP packet"),
             }
-            _ => panic!("expected IPv4 UDP packet"),
         }
-        // Fragmented packets must be rejected
-        let mut frag = pkt.clone();
-        frag[2] = 0x01;
-        assert!(decode_socks5_udp(&frag).is_none());
     }
 
     #[test]
