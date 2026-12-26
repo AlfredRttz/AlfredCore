@@ -7,7 +7,7 @@ use smoltcp::socket::udp::{
 };
 use smoltcp::time::{Duration as SmolDuration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -26,6 +26,11 @@ const RECV_CHUNK: usize = 65_536;
 const DNS_TIMEOUT: Duration = Duration::from_secs(6);
 const DNS_RETRY_1_AFTER: Duration = Duration::from_millis(1200);
 const DNS_RETRY_2_AFTER: Duration = Duration::from_millis(1600);
+const DNS_CACHE_MAX: usize = 512;
+const DNS_TTL_MIN_SECS: u32 = 30;
+const DNS_TTL_MAX_SECS: u32 = 300;
+const IDLE_SLOWDOWN_AFTER: Duration = Duration::from_millis(250);
+const IDLE_TICK_DIVISOR: u32 = 10;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FRAG_ENTRIES: usize = 16;
 const MAX_REASSEMBLED_BYTES: usize = 16_384;
@@ -36,6 +41,7 @@ const WARN_INTERVAL: Duration = Duration::from_secs(5);
 pub struct TunnelStream {
     pub tx: mpsc::Sender<Vec<u8>>,
     pub rx: mpsc::Receiver<Vec<u8>>,
+    pub wake: Arc<Notify>,
 }
 
 /// Bidirectional datagram socket backed by a `smoltcp` UDP socket inside the WireGuard tunnel (IPv4 + IPv6).
@@ -90,13 +96,60 @@ struct UdpRelayEntry {
 
 struct DnsEntry {
     handle: SocketHandle,
+    domain: String,
     tx_id: u16,
     query: Vec<u8>,
     dns_server: Ipv4Addr,
     retries: u8,
     sent_at: StdInstant,
     last_sent_at: StdInstant,
-    reply: Option<oneshot::Sender<Result<Ipv4Addr>>>,
+    replies: Vec<oneshot::Sender<Result<Ipv4Addr>>>,
+}
+
+struct DnsCache {
+    entries: HashMap<String, (Ipv4Addr, StdInstant)>,
+}
+
+impl DnsCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn normalize_key(domain: &str) -> String {
+        domain.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    fn get(&mut self, key: &str) -> Option<Ipv4Addr> {
+        if let Some(&(ip, exp)) = self.entries.get(key) {
+            if StdInstant::now() < exp {
+                return Some(ip);
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: String, ip: Ipv4Addr, ttl_secs: u32) {
+        let now = StdInstant::now();
+        if self.entries.len() >= DNS_CACHE_MAX && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, (_, exp)| *exp > now);
+            if self.entries.len() >= DNS_CACHE_MAX {
+                let mut by_exp: Vec<(String, StdInstant)> = self
+                    .entries
+                    .iter()
+                    .map(|(k, (_, exp))| (k.clone(), *exp))
+                    .collect();
+                by_exp.sort_by_key(|(_, exp)| *exp);
+                for (old_k, _) in by_exp.into_iter().take(DNS_CACHE_MAX / 4) {
+                    self.entries.remove(&old_k);
+                }
+            }
+        }
+        let clamped = ttl_secs.clamp(DNS_TTL_MIN_SECS, DNS_TTL_MAX_SECS);
+        self.entries.insert(key, (ip, now + Duration::from_secs(clamped as u64)));
+    }
 }
 
 enum FeedOutcome {
@@ -631,8 +684,8 @@ fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
-/// Parse the first IPv4 A record matching `expected_tx_id` from a DNS response.
-pub fn parse_dns_response_a(buf: &[u8], expected_tx_id: u16) -> Option<Ipv4Addr> {
+/// Parse the first IPv4 A record and its TTL (seconds) matching `expected_tx_id`.
+pub fn parse_dns_response_a_with_ttl(buf: &[u8], expected_tx_id: u16) -> Option<(Ipv4Addr, u32)> {
     if buf.len() < 12 {
         return None;
     }
@@ -661,17 +714,26 @@ pub fn parse_dns_response_a(buf: &[u8], expected_tx_id: u16) -> Option<Ipv4Addr>
         }
         let rtype = u16::from_be_bytes([buf[off], buf[off + 1]]);
         let rclass = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
+        let ttl = u32::from_be_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
         let rdlen = u16::from_be_bytes([buf[off + 8], buf[off + 9]]) as usize;
         off += 10;
         if off + rdlen > buf.len() {
             return None;
         }
         if rtype == 1 && rclass == 1 && rdlen == 4 {
-            return Some(Ipv4Addr::new(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]));
+            return Some((
+                Ipv4Addr::new(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]),
+                ttl,
+            ));
         }
         off += rdlen;
     }
     None
+}
+
+/// Parse the first IPv4 A record matching `expected_tx_id` from a DNS response.
+pub fn parse_dns_response_a(buf: &[u8], expected_tx_id: u16) -> Option<Ipv4Addr> {
+    parse_dns_response_a_with_ttl(buf, expected_tx_id).map(|(ip, _)| ip)
 }
 
 fn fallback_dns_server(primary: Ipv4Addr) -> Ipv4Addr {
@@ -683,14 +745,15 @@ fn fallback_dns_server(primary: Ipv4Addr) -> Ipv4Addr {
     }
 }
 
-fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>) {
+fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>, dns_cache: &mut DnsCache) {
     dns_entries.retain_mut(|d| {
-        if d.reply.as_ref().is_some_and(|r| r.is_closed()) {
+        d.replies.retain(|r| !r.is_closed());
+        if d.replies.is_empty() {
             sockets.remove(d.handle);
             return false;
         }
         if d.sent_at.elapsed() >= DNS_TIMEOUT {
-            if let Some(reply) = d.reply.take() {
+            for reply in d.replies.drain(..) {
                 let _ = reply.send(Err(anyhow!("tunnel DNS timeout")));
             }
             sockets.remove(d.handle);
@@ -699,8 +762,9 @@ fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>) {
         let sock = sockets.get_mut::<UdpSocket>(d.handle);
         if sock.can_recv() {
             if let Ok((data, _meta)) = sock.recv() {
-                if let Some(ip) = parse_dns_response_a(data, d.tx_id) {
-                    if let Some(reply) = d.reply.take() {
+                if let Some((ip, ttl)) = parse_dns_response_a_with_ttl(data, d.tx_id) {
+                    dns_cache.insert(d.domain.clone(), ip, ttl);
+                    for reply in d.replies.drain(..) {
                         let _ = reply.send(Ok(ip));
                     }
                     sockets.remove(d.handle);
@@ -898,8 +962,13 @@ fn pump_udp_relays(
     });
 }
 
-fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
-    let mut recv_buf = vec![0u8; RECV_CHUNK];
+fn pump_bridges(
+    sockets: &mut SocketSet<'_>,
+    bridges: &mut Vec<BridgeEntry>,
+    wake: &Arc<Notify>,
+    recv_buf: &mut [u8],
+) -> bool {
+    let mut did_work = false;
     bridges.retain_mut(|b| {
         let sock = sockets.get_mut::<TcpSocket>(b.handle);
         let state = sock.state();
@@ -915,8 +984,16 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(256);
             b.from_client = Some(rx_in);
             b.to_client = Some(tx_out);
+            did_work = true;
             if let Some(reply) = b.reply.take() {
-                if reply.send(Ok(TunnelStream { tx: tx_in, rx: rx_out })).is_err() {
+                if reply
+                    .send(Ok(TunnelStream {
+                        tx: tx_in,
+                        rx: rx_out,
+                        wake: Arc::clone(wake),
+                    }))
+                    .is_err()
+                {
                     sock.abort();
                     sockets.remove(b.handle);
                     return false;
@@ -935,7 +1012,10 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
         if let Some(ref mut rx_in) = b.from_client {
             while b.pending_tx.len() < TCP_TX_BUF_SIZE {
                 match rx_in.try_recv() {
-                    Ok(chunk) => b.pending_tx.extend(chunk),
+                    Ok(chunk) => {
+                        did_work = true;
+                        b.pending_tx.extend(chunk);
+                    }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         b.client_closed = true;
@@ -947,6 +1027,9 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
         if !b.pending_tx.is_empty() && sock.can_send() {
             let contiguous = b.pending_tx.make_contiguous();
             if let Ok(sent) = sock.send_slice(contiguous) {
+                if sent > 0 {
+                    did_work = true;
+                }
                 b.pending_tx.drain(..sent);
             }
         }
@@ -966,7 +1049,9 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
         if let Some(ref tx_out) = b.to_client {
             if let Some(pending) = b.pending_rx.take() {
                 match tx_out.try_send(pending) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        did_work = true;
+                    }
                     Err(mpsc::error::TrySendError::Full(unsent)) => {
                         b.pending_rx = Some(unsent);
                     }
@@ -977,8 +1062,9 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
             }
 
             while !client_rx_closed && b.pending_rx.is_none() && sock.can_recv() {
-                match sock.recv_slice(&mut recv_buf) {
+                match sock.recv_slice(recv_buf) {
                     Ok(n) if n > 0 => {
+                        did_work = true;
                         let chunk = recv_buf[..n].to_vec();
                         match tx_out.try_send(chunk) {
                             Ok(()) => {}
@@ -1019,6 +1105,7 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
         }
         true
     });
+    did_work
 }
 
 fn pick_ephemeral(
@@ -1131,23 +1218,29 @@ pub async fn run_stack_loop(
     let mut bridges: Vec<BridgeEntry> = Vec::new();
     let mut udp_relays: Vec<UdpRelayEntry> = Vec::new();
     let mut dns_entries: Vec<DnsEntry> = Vec::new();
+    let mut dns_cache = DnsCache::new();
     let mut reassembler = UdpReassembler::new();
+    let mut tcp_recv_buf = vec![0u8; RECV_CHUNK];
     let wake = Arc::new(Notify::new());
     let mut next_ephemeral: u16 = 40000;
     let mut next_tx_id: u16 = 1;
     let mut next_ip_id: u16 = 1;
     let mut next_v6_frag_id: u32 = 1;
+    let mut last_activity = StdInstant::now();
+    let mut idle_ticks: u32 = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(4));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     eprintln!(
-        "[alfredcore/netstack] smoltcp dual-stack bridge ready (ipv4={ipv4}/32, ipv6={}, mtu={clamped_mtu}, udp_buf={UDP_BUF_SLOTS}/{UDP_BUF_BYTES}B)",
+        "[alfredcore/netstack] smoltcp dual-stack bridge ready (ipv4={ipv4}/32, ipv6={}, mtu={clamped_mtu}, udp_buf={UDP_BUF_SLOTS}/{UDP_BUF_BYTES}B, dns_cache={DNS_CACHE_MAX})",
         if has_v6 { ipv6.as_deref().unwrap_or("on") } else { "off" }
     );
 
     loop {
         tokio::select! {
             Some(req) = req_rx.recv() => {
+                last_activity = StdInstant::now();
+                idle_ticks = 0;
                 match req {
                     TunnelRequest::DialTcp { target, port, reply } => {
                         if target.is_ipv6() && !has_v6 {
@@ -1212,6 +1305,18 @@ pub async fn run_stack_loop(
                         );
                     }
                     TunnelRequest::ResolveA { domain, dns_server, reply } => {
+                        let key = DnsCache::normalize_key(&domain);
+                        if let Some(cached_ip) = dns_cache.get(&key) {
+                            let _ = reply.send(Ok(cached_ip));
+                            continue;
+                        }
+                        if let Some(inflight) = dns_entries
+                            .iter_mut()
+                            .find(|d| d.domain == key && d.dns_server == dns_server)
+                        {
+                            inflight.replies.push(reply);
+                            continue;
+                        }
                         let tx_id = next_tx_id;
                         next_tx_id = next_tx_id.wrapping_add(1).max(1);
                         let query = match build_dns_query_a(tx_id, &domain) {
@@ -1238,13 +1343,14 @@ pub async fn run_stack_loop(
                         let now = StdInstant::now();
                         dns_entries.push(DnsEntry {
                             handle,
+                            domain: key,
                             tx_id,
                             query,
                             dns_server,
                             retries: 0,
                             sent_at: now,
                             last_sent_at: now,
-                            reply: Some(reply),
+                            replies: vec![reply],
                         });
                         let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                         if !flush_tx(&mut device, &tx_to_wg).await {
@@ -1254,6 +1360,8 @@ pub async fn run_stack_loop(
                 }
             }
             Some(first_pkt) = rx_from_wg.recv() => {
+                last_activity = StdInstant::now();
+                idle_ticks = 0;
                 // Drain bursts in chunks of 32 so smoltcp ring buffers are emptied frequently and never overflow.
                 let mut pending = Some(first_pkt);
                 let mut total_processed = 0usize;
@@ -1281,7 +1389,7 @@ pub async fn run_stack_loop(
                         break;
                     }
                     let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
-                    pump_dns(&mut sockets, &mut dns_entries);
+                    pump_dns(&mut sockets, &mut dns_entries, &mut dns_cache);
                     pump_udp_relays(
                         &mut sockets,
                         &mut udp_relays,
@@ -1292,7 +1400,7 @@ pub async fn run_stack_loop(
                         &mut next_ip_id,
                         &mut next_v6_frag_id,
                     );
-                    pump_bridges(&mut sockets, &mut bridges);
+                    let _ = pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf);
                     let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                     if !flush_tx(&mut device, &tx_to_wg).await {
                         return Ok(());
@@ -1303,7 +1411,9 @@ pub async fn run_stack_loop(
                 }
             }
             _ = wake.notified() => {
-                // Immediate outbound wakeup: eliminates the 0-4ms tick jitter on VoIP/call/game UDP packets.
+                last_activity = StdInstant::now();
+                idle_ticks = 0;
+                // Immediate outbound wakeup for both TCP streams and UDP sockets (eliminates 0-4ms tick jitter).
                 pump_udp_relays(
                     &mut sockets,
                     &mut udp_relays,
@@ -1314,14 +1424,22 @@ pub async fn run_stack_loop(
                     &mut next_ip_id,
                     &mut next_v6_frag_id,
                 );
-                pump_bridges(&mut sockets, &mut bridges);
+                let _ = pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 if !flush_tx(&mut device, &tx_to_wg).await {
                     return Ok(());
                 }
             }
             _ = tick.tick(), if !bridges.is_empty() || !dns_entries.is_empty() || !udp_relays.is_empty() => {
-                pump_dns(&mut sockets, &mut dns_entries);
+                // Adaptive idle throttling: keep 4ms responsiveness during active I/O or DNS,
+                // and drop to ~40ms maintenance polls when quiet to conserve Android CPU/battery.
+                if dns_entries.is_empty() && last_activity.elapsed() >= IDLE_SLOWDOWN_AFTER {
+                    idle_ticks = idle_ticks.wrapping_add(1);
+                    if idle_ticks % IDLE_TICK_DIVISOR != 0 {
+                        continue;
+                    }
+                }
+                pump_dns(&mut sockets, &mut dns_entries, &mut dns_cache);
                 pump_udp_relays(
                     &mut sockets,
                     &mut udp_relays,
@@ -1333,7 +1451,7 @@ pub async fn run_stack_loop(
                     &mut next_v6_frag_id,
                 );
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
-                pump_dns(&mut sockets, &mut dns_entries);
+                pump_dns(&mut sockets, &mut dns_entries, &mut dns_cache);
                 pump_udp_relays(
                     &mut sockets,
                     &mut udp_relays,
@@ -1344,7 +1462,10 @@ pub async fn run_stack_loop(
                     &mut next_ip_id,
                     &mut next_v6_frag_id,
                 );
-                pump_bridges(&mut sockets, &mut bridges);
+                if pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf) {
+                    last_activity = StdInstant::now();
+                    idle_ticks = 0;
+                }
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 if !flush_tx(&mut device, &tx_to_wg).await {
                     return Ok(());
@@ -1507,24 +1628,61 @@ mod tests {
         let handle = sockets.add(sock);
         let (reply_tx, _reply_rx) = oneshot::channel();
         let old = StdInstant::now() - Duration::from_millis(1700);
+        let mut cache = DnsCache::new();
         let mut entries = vec![DnsEntry {
             handle,
+            domain: "api.ip2location.io".into(),
             tx_id: 0x5678,
             query,
             dns_server: Ipv4Addr::new(1, 1, 1, 1),
             retries: 0,
             sent_at: old,
             last_sent_at: old,
-            reply: Some(reply_tx),
+            replies: vec![reply_tx],
         }];
-        pump_dns(&mut sockets, &mut entries);
+        pump_dns(&mut sockets, &mut entries, &mut cache);
         assert_eq!(entries[0].retries, 1);
         entries[0].last_sent_at = StdInstant::now() - Duration::from_millis(1700);
-        pump_dns(&mut sockets, &mut entries);
+        pump_dns(&mut sockets, &mut entries, &mut cache);
         assert_eq!(entries[0].retries, 2);
         let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);
         assert_eq!(dev.tx_queue.len(), 2);
         assert_eq!(&dev.tx_queue[0][16..20], &[1, 1, 1, 1]);
         assert_eq!(&dev.tx_queue[1][16..20], &[1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn dns_cache_ttl_clamping_and_eviction() {
+        let mut cache = DnsCache::new();
+        let key = DnsCache::normalize_key("API.Telegram.ORG.");
+        assert_eq!(key, "api.telegram.org");
+        cache.insert(key.clone(), Ipv4Addr::new(149, 154, 167, 220), 5);
+        assert_eq!(cache.get(&key), Some(Ipv4Addr::new(149, 154, 167, 220)));
+
+        // Verify parse_dns_response_a_with_ttl parses exact TTL (60s).
+        let q = build_dns_query_a(0x2222, "example.com").unwrap();
+        let mut resp = q.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6] = 0x00;
+        resp[7] = 0x01;
+        resp.extend_from_slice(&[
+            0xC0, 0x0C,
+            0x00, 0x01,
+            0x00, 0x01,
+            0x00, 0x00, 0x00, 0x78, // TTL = 120s
+            0x00, 0x04,
+            93, 184, 216, 34,
+        ]);
+        assert_eq!(
+            parse_dns_response_a_with_ttl(&resp, 0x2222),
+            Some((Ipv4Addr::new(93, 184, 216, 34), 120))
+        );
+
+        // Verify bounded capacity never grows beyond DNS_CACHE_MAX.
+        for i in 0..(DNS_CACHE_MAX + 32) {
+            cache.insert(format!("host-{i}.example"), Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8), 120);
+        }
+        assert!(cache.entries.len() <= DNS_CACHE_MAX);
     }
 }

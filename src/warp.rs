@@ -1,5 +1,5 @@
 use crate::crypto::generate_keypair;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,24 +97,52 @@ pub async fn ensure_identity_at(work_dir: &Path, filename: &str) -> Result<WarpI
         "locale": "en_US",
     });
 
-    let resp = client
-        .post(WARP_REG_URL)
-        .header("CF-Client-Version", "a-6.11-2223")
-        .json(&payload)
-        .send()
-        .await
-        .context("WARP registration request failed")?;
-
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!(
-            "WARP registration HTTP {code}: {}",
-            body.chars().take(200).collect::<String>()
-        ));
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut reg_json: Option<Value> = None;
+    for (idx, delay_ms) in [0u64, 500, 1200].into_iter().enumerate() {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        match client
+            .post(WARP_REG_URL)
+            .header("CF-Client-Version", "a-6.11-2223")
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                Ok(v) => {
+                    reg_json = Some(v);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(anyhow::Error::from(err).context("invalid JSON from WARP registration"));
+                }
+            },
+            Ok(resp) => {
+                let code = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let err = anyhow!(
+                    "WARP registration HTTP {code}: {}",
+                    body.chars().take(200).collect::<String>()
+                );
+                if code.is_client_error() && code.as_u16() != 429 {
+                    return Err(err);
+                }
+                eprintln!("[alfredcore/warp] registration attempt {} failed ({code}); retrying", idx + 1);
+                last_err = Some(err);
+            }
+            Err(err) => {
+                eprintln!("[alfredcore/warp] registration attempt {} network error; retrying", idx + 1);
+                last_err = Some(anyhow::Error::from(err).context("WARP registration request failed"));
+            }
+        }
     }
 
-    let v: Value = resp.json().await.context("invalid JSON from WARP registration")?;
+    let v = match reg_json {
+        Some(v) => v,
+        None => return Err(last_err.unwrap_or_else(|| anyhow!("WARP registration failed"))),
+    };
     let device_id = v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string();
     let token = v.get("token").and_then(|x| x.as_str()).unwrap_or_default().to_string();
     let cfg = v.get("config").ok_or_else(|| anyhow!("missing 'config' in WARP response"))?;

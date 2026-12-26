@@ -485,6 +485,7 @@ async fn handle_client(mut client: TcpStream, mode: UpstreamMode) -> Result<()> 
             let (mut cr, mut cw) = client.into_split();
             let mut rx_from_tunnel = stream.rx;
             let tx_to_tunnel = stream.tx;
+            let tcp_wake = stream.wake;
 
             let c2t = tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
@@ -495,9 +496,12 @@ async fn handle_client(mut client: TcpStream, mode: UpstreamMode) -> Result<()> 
                             if tx_to_tunnel.send(buf[..n].to_vec()).await.is_err() {
                                 break;
                             }
+                            tcp_wake.notify_one();
                         }
                     }
                 }
+                drop(tx_to_tunnel);
+                tcp_wake.notify_one();
             });
             let t2c = tokio::spawn(async move {
                 while let Some(chunk) = rx_from_tunnel.recv().await {

@@ -1,30 +1,36 @@
 # AlfredCore
 
-Ultra-lightweight **Rust** tunnel core built for **Android (`arm64-v8a`)** and **ThroneForAndroid**.
+Ultra-lightweight **Rust** tunnel core built for **Android (`arm64-v8a`, `armeabi-v7a`, `x86_64`)** and **Linux (`x86_64`)**, powering the native `Alfred` outbound inside **ThroneForAndroid**.
 
-## Goals
-- **Tiny footprint:** `opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"` (single compact binary, no Go runtime/GC).
-- **Mobile-first stability:** clean keepalive/session handling, fast endpoint selection, no duplicate background loops.
-- **Psiphon Chaining:** built-in zlib decompression for `psiphon_servers.dat`, `UpstreamProxyURL` chaining, Android 14+ Conscrypt `SSL_CERT_DIR` handling, and ISO exit region selection (`JP`, `DE`, `NL`, ... or `AUTO`).
-
-## Current Status (`v0.1.0`)
-- [x] CLI compatible with `ThroneForAndroid` / `PattNG` flags (`--bind`, `--protocol`, `--scan`, `--ip`, `--peer`, `--psiphon`, `--psiphon-bind`, `--psiphon-only`, `--psiphon-region`, `--psiphon-server-entries`, `--scan-only`)
-- [x] Concurrent Cloudflare WARP/Anycast endpoint scanner (`turbo` & `balanced`)
-- [x] Minimal async SOCKS5 server (`NO_AUTH`, `CONNECT`)
-- [x] Psiphon launcher + zlib server-list unpacker
-- [x] GitHub Actions CI: unit tests + Android `arm64-v8a` cross-compile (`libalfredcore.so`)
-- [ ] Next: native WireGuard / Noise / MASQUE outer transport + seamless Wi-Fi↔4G roaming
+## Highlights (`v0.9.7`)
+- **Tiny native footprint:** compiled with `opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"`, and trimmed `tokio` features (~1.6–2.8 MB stripped Android `.so`, zero Go runtime/GC overhead).
+- **Real WireGuard (`boringtun`) + Happy Eyeballs racing:** concurrent 4-way UDP endpoint racing with verified Noise handshakes, cached lowest-latency endpoint persistence, 2 MB OS `SO_RCVBUF`/`SO_SNDBUF` tuning, `ENOBUFS` resilience, and 2-way in-place liveness probing.
+- **Anti-DPI obfuscation (`--obfs`):** rotating decoy bursts (`junk`, RFC 5389 `stun`/WebRTC Binding Request, `clean`, `quic-decoy`, `dtls-decoy`), Cloudflare WARP 3-byte `reserved` headers, and jittered keepalives.
+- **WARP-in-WARP (`--wow`):** double WireGuard tunnel with outer-ready watch gating and large 1 MB outer UDP mux buffers for full-speed native TCP+UDP without Psiphon SSH overhead.
+- **High-BDP Dual-Stack `smoltcp` Bridge:** IPv4+IPv6 TCP (`512 KB`/`256 KB`) + UDP (`256 KB`/`1 MB`) + RFC 791/8200 UDP fragmentation & out-of-order reassembly, reusable zero-alloc TCP RX buffer, immediate `Notify` wakeup on both TCP & UDP outbound writes, adaptive idle polling for low mobile battery usage, and shared TTL DNS cache with in-flight query coalescing & fallback retry (`1.0.0.1` / `8.8.8.8`).
+- **Full RFC 1928 SOCKS5 (`CONNECT` + `UDP ASSOCIATE`)** with async non-blocking UDP domain resolution.
+- **AlfredProto v1 (`--protocol alfred` + `alfredcore-server`):** encrypted anti-DPI TCP tunnel for networks where UDP is completely blocked.
+- **Psiphon Chaining Supervisor:** automatic zlib unpacking of `psiphon_servers.dat`, auto-respawn watchdog, Android 14+ Conscrypt `SSL_CERT_DIR` handling, and ISO exit region selection (`JP`, `DE`, `NL`, ..., or `AUTO`).
 
 ## Usage
 ```bash
-# Scan fastest endpoint
+# Scan fastest verified WARP UDP endpoint
 alfredcore --scan turbo --scan-only
 
-# Run local SOCKS5 proxy
-alfredcore --bind 127.0.0.1:10808 --protocol auto --scan turbo
+# Run local SOCKS5 (TCP + UDP) over WARP with rotating anti-DPI decoys
+alfredcore --bind 127.0.0.1:10808 --protocol auto --scan turbo --obfs auto
 
-# Chain Psiphon (Japan) over AlfredCore
+# Run with STUN/WebRTC decoy mode
+alfredcore --bind 127.0.0.1:10808 --obfs stun
+
+# Run WARP-in-WARP (double WireGuard)
+alfredcore --bind 127.0.0.1:10808 --wow
+
+# Chain Psiphon (Germany) over AlfredCore
 ALFRED_PSIPHON_BIN=./libpsiphon-tunnel-core.so \
   alfredcore --bind 127.0.0.1:10809 --psiphon --psiphon-bind 127.0.0.1:10808 \
-  --psiphon-region JP --psiphon-server-entries ./psiphon_servers.dat
+  --psiphon-region DE --psiphon-server-entries ./psiphon_servers.dat
 ```
+
+## License
+MIT

@@ -57,6 +57,7 @@ pub async fn run_inner_wg_over_outer_udp(
     }
 
     let mut attempt: usize = 0;
+    let mut stick_once = false;
     let mut dst = vec![0u8; MAX_PACKET];
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -246,7 +247,13 @@ pub async fn run_inner_wg_over_outer_udp(
                 }
             }
         }
-        attempt = attempt.wrapping_add(1);
+        if established && started_at.elapsed() >= Duration::from_secs(30) && !stick_once {
+            // Give a long-lived healthy inner endpoint one immediate retry before rotating.
+            stick_once = true;
+        } else {
+            stick_once = false;
+            attempt = attempt.wrapping_add(1);
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
