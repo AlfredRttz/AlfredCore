@@ -2,22 +2,33 @@ use anyhow::{anyhow, Result};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
-use smoltcp::socket::udp::{PacketBuffer as UdpPacketBuffer, PacketMetadata, Socket as UdpSocket};
+use smoltcp::socket::udp::{
+    PacketBuffer as UdpPacketBuffer, PacketMetadata, SendError as UdpSendError, Socket as UdpSocket,
+};
 use smoltcp::time::{Duration as SmolDuration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 const TCP_RX_BUF_SIZE: usize = 524_288; // 512 KB (enables window scaling for high-BDP WARP+Psiphon throughput)
 const TCP_TX_BUF_SIZE: usize = 262_144; // 256 KB
-const UDP_BUF_BYTES: usize = 65_536;
-const UDP_BUF_SLOTS: usize = 64;
+const UDP_BUF_BYTES: usize = 262_144; // 256 KB per direction (4x larger to absorb call/game bursts)
+const UDP_BUF_SLOTS: usize = 256;
+const UDP_CHAN_CAP: usize = 512;
+const WOW_UDP_BUF_BYTES: usize = 1_048_576; // 1 MB per direction for WARP-in-WARP outer mux socket
+const WOW_UDP_BUF_SLOTS: usize = 1024;
+const WOW_UDP_CHAN_CAP: usize = 2048;
 const RECV_CHUNK: usize = 65_536;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_FRAG_ENTRIES: usize = 16;
+const MAX_REASSEMBLED_BYTES: usize = 16_384;
+const FRAG_TIMEOUT: Duration = Duration::from_secs(2);
+const WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Bidirectional byte stream backed by a `smoltcp` TCP socket inside the WireGuard tunnel.
 pub struct TunnelStream {
@@ -29,6 +40,7 @@ pub struct TunnelStream {
 pub struct TunnelUdpSocket {
     pub tx: mpsc::Sender<(IpAddr, u16, Vec<u8>)>,
     pub rx: mpsc::Receiver<(IpAddr, u16, Vec<u8>)>,
+    pub wake: Arc<Notify>,
 }
 
 /// Request from the SOCKS5 listener asking `netstack` to open TCP, open UDP, or resolve DNS through WireGuard.
@@ -39,6 +51,9 @@ pub enum TunnelRequest {
         reply: oneshot::Sender<Result<TunnelStream>>,
     },
     OpenUdp {
+        reply: oneshot::Sender<Result<TunnelUdpSocket>>,
+    },
+    OpenUdpLarge {
         reply: oneshot::Sender<Result<TunnelUdpSocket>>,
     },
     ResolveA {
@@ -64,7 +79,11 @@ struct UdpRelayEntry {
     to_client: mpsc::Sender<(IpAddr, u16, Vec<u8>)>,
     pending_tx: VecDeque<(IpAddr, u16, Vec<u8>)>,
     pending_rx: Option<(IpAddr, u16, Vec<u8>)>,
+    max_slots: usize,
     last_active: StdInstant,
+    dropped_rx: u64,
+    dropped_tx: u64,
+    last_warn: Option<StdInstant>,
 }
 
 struct DnsEntry {
@@ -72,6 +91,360 @@ struct DnsEntry {
     tx_id: u16,
     sent_at: StdInstant,
     reply: Option<oneshot::Sender<Result<Ipv4Addr>>>,
+}
+
+enum FeedOutcome {
+    NotFragmented,
+    Consumed,
+    Reassembled {
+        src_ip: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+        payload: Vec<u8>,
+    },
+}
+
+#[derive(Hash, Eq, PartialEq, Clone)]
+enum FragKey {
+    V4(Ipv4Addr, Ipv4Addr, u16),
+    V6(Ipv6Addr, Ipv6Addr, u32),
+}
+
+struct FragEntry {
+    key: FragKey,
+    created_at: StdInstant,
+    buf: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+    total_len: Option<usize>,
+}
+
+impl FragEntry {
+    fn insert(&mut self, offset: usize, data: &[u8], more: bool) -> bool {
+        let end = match offset.checked_add(data.len()) {
+            Some(e) if e <= MAX_REASSEMBLED_BYTES => e,
+            _ => return false,
+        };
+        if end > self.buf.len() {
+            self.buf.resize(end, 0);
+        }
+        self.buf[offset..end].copy_from_slice(data);
+        if !more {
+            self.total_len = Some(end);
+        }
+        self.ranges.push((offset, end));
+        self.ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.ranges.len());
+        for (s, e) in self.ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        self.ranges = merged;
+        true
+    }
+
+    fn is_complete(&self) -> bool {
+        if let Some(total) = self.total_len {
+            self.ranges.len() == 1 && self.ranges[0].0 == 0 && self.ranges[0].1 >= total
+        } else {
+            false
+        }
+    }
+}
+
+struct UdpReassembler {
+    entries: Vec<FragEntry>,
+}
+
+impl UdpReassembler {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn gc(&mut self) {
+        self.entries.retain(|e| e.created_at.elapsed() < FRAG_TIMEOUT);
+    }
+
+    fn feed(&mut self, pkt: &[u8]) -> FeedOutcome {
+        if pkt.is_empty() {
+            return FeedOutcome::NotFragmented;
+        }
+        let version = pkt[0] >> 4;
+        if version == 4 {
+            self.feed_v4(pkt)
+        } else if version == 6 {
+            self.feed_v6(pkt)
+        } else {
+            FeedOutcome::NotFragmented
+        }
+    }
+
+    fn feed_v4(&mut self, pkt: &[u8]) -> FeedOutcome {
+        if pkt.len() < 20 {
+            return FeedOutcome::NotFragmented;
+        }
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl {
+            return FeedOutcome::NotFragmented;
+        }
+        let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+        if total_len < ihl || total_len > pkt.len() {
+            return FeedOutcome::NotFragmented;
+        }
+        let flags_frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+        let more = (flags_frag & 0x2000) != 0;
+        let offset = ((flags_frag & 0x1FFF) as usize) * 8;
+        if !more && offset == 0 {
+            return FeedOutcome::NotFragmented;
+        }
+        if pkt[9] != 17 {
+            return FeedOutcome::Consumed;
+        }
+        let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+        let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        let ip_id = u16::from_be_bytes([pkt[4], pkt[5]]);
+        let key = FragKey::V4(src_ip, dst_ip, ip_id);
+        self.push_fragment(key, IpAddr::V4(src_ip), offset, &pkt[ihl..total_len], more)
+    }
+
+    fn feed_v6(&mut self, pkt: &[u8]) -> FeedOutcome {
+        if pkt.len() < 48 || pkt[6] != 44 {
+            return FeedOutcome::NotFragmented;
+        }
+        let next_hdr = pkt[40];
+        if next_hdr != 17 {
+            return FeedOutcome::Consumed;
+        }
+        let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+        if payload_len < 8 || 40 + payload_len > pkt.len() {
+            return FeedOutcome::Consumed;
+        }
+        let frag_field = u16::from_be_bytes([pkt[42], pkt[43]]);
+        let offset = ((frag_field >> 3) as usize) * 8;
+        let more = (frag_field & 0x0001) != 0;
+        if !more && offset == 0 {
+            return FeedOutcome::NotFragmented;
+        }
+        let mut src_o = [0u8; 16];
+        let mut dst_o = [0u8; 16];
+        src_o.copy_from_slice(&pkt[8..24]);
+        dst_o.copy_from_slice(&pkt[24..40]);
+        let src_ip = Ipv6Addr::from(src_o);
+        let dst_ip = Ipv6Addr::from(dst_o);
+        let frag_id = u32::from_be_bytes([pkt[44], pkt[45], pkt[46], pkt[47]]);
+        let key = FragKey::V6(src_ip, dst_ip, frag_id);
+        self.push_fragment(key, IpAddr::V6(src_ip), offset, &pkt[48..40 + payload_len], more)
+    }
+
+    fn push_fragment(
+        &mut self,
+        key: FragKey,
+        src_ip: IpAddr,
+        offset: usize,
+        data: &[u8],
+        more: bool,
+    ) -> FeedOutcome {
+        self.gc();
+        let pos = if let Some(idx) = self.entries.iter().position(|e| e.key == key) {
+            idx
+        } else {
+            if self.entries.len() >= MAX_FRAG_ENTRIES {
+                self.entries.remove(0);
+            }
+            self.entries.push(FragEntry {
+                key,
+                created_at: StdInstant::now(),
+                buf: Vec::with_capacity(data.len().max(2048).min(MAX_REASSEMBLED_BYTES)),
+                ranges: Vec::with_capacity(4),
+                total_len: None,
+            });
+            self.entries.len() - 1
+        };
+
+        if !self.entries[pos].insert(offset, data, more) {
+            self.entries.remove(pos);
+            return FeedOutcome::Consumed;
+        }
+        if !self.entries[pos].is_complete() {
+            return FeedOutcome::Consumed;
+        }
+        let entry = self.entries.remove(pos);
+        let total = entry.total_len.unwrap_or(0);
+        if total < 8 || entry.buf.len() < 8 {
+            return FeedOutcome::Consumed;
+        }
+        let src_port = u16::from_be_bytes([entry.buf[0], entry.buf[1]]);
+        let dst_port = u16::from_be_bytes([entry.buf[2], entry.buf[3]]);
+        let udp_len = u16::from_be_bytes([entry.buf[4], entry.buf[5]]) as usize;
+        if udp_len < 8 || udp_len > total || udp_len > entry.buf.len() {
+            return FeedOutcome::Consumed;
+        }
+        FeedOutcome::Reassembled {
+            src_ip,
+            src_port,
+            dst_port,
+            payload: entry.buf[8..udp_len].to_vec(),
+        }
+    }
+}
+
+fn sum_words(mut acc: u32, data: &[u8]) -> u32 {
+    let mut i = 0;
+    while i + 1 < data.len() {
+        acc += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        acc += (data[i] as u32) << 8;
+    }
+    acc
+}
+
+fn finalize_checksum(mut acc: u32) -> u16 {
+    while (acc >> 16) != 0 {
+        acc = (acc & 0xFFFF) + (acc >> 16);
+    }
+    !(acc as u16)
+}
+
+fn build_udp_segment_v4(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let mut seg = Vec::with_capacity(udp_len as usize);
+    seg.extend_from_slice(&src_port.to_be_bytes());
+    seg.extend_from_slice(&dst_port.to_be_bytes());
+    seg.extend_from_slice(&udp_len.to_be_bytes());
+    seg.extend_from_slice(&[0u8, 0u8]);
+    seg.extend_from_slice(payload);
+
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src.octets());
+    pseudo[4..8].copy_from_slice(&dst.octets());
+    pseudo[9] = 17;
+    pseudo[10..12].copy_from_slice(&udp_len.to_be_bytes());
+    let mut csum = finalize_checksum(sum_words(sum_words(0, &pseudo), &seg));
+    if csum == 0 {
+        csum = 0xFFFF;
+    }
+    seg[6..8].copy_from_slice(&csum.to_be_bytes());
+    seg
+}
+
+fn build_udp_segment_v6(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u32;
+    let mut seg = Vec::with_capacity(udp_len as usize);
+    seg.extend_from_slice(&src_port.to_be_bytes());
+    seg.extend_from_slice(&dst_port.to_be_bytes());
+    seg.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    seg.extend_from_slice(&[0u8, 0u8]);
+    seg.extend_from_slice(payload);
+
+    let mut pseudo = [0u8; 40];
+    pseudo[0..16].copy_from_slice(&src.octets());
+    pseudo[16..32].copy_from_slice(&dst.octets());
+    pseudo[32..36].copy_from_slice(&udp_len.to_be_bytes());
+    pseudo[39] = 17;
+    let mut csum = finalize_checksum(sum_words(sum_words(0, &pseudo), &seg));
+    if csum == 0 {
+        csum = 0xFFFF;
+    }
+    seg[6..8].copy_from_slice(&csum.to_be_bytes());
+    seg
+}
+
+/// Build RFC 791 IPv4 fragments for a UDP datagram larger than `mtu - 28`.
+fn fragment_udp_v4(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+    mtu: usize,
+    ip_id: u16,
+) -> Vec<Vec<u8>> {
+    if payload.len() > 65_507 {
+        return Vec::new();
+    }
+    let max_frag_data = ((mtu.saturating_sub(20)) / 8) * 8;
+    if max_frag_data < 8 {
+        return Vec::new();
+    }
+    let seg = build_udp_segment_v4(src, dst, src_port, dst_port, payload);
+    let mut out = Vec::with_capacity((seg.len() + max_frag_data - 1) / max_frag_data);
+    let mut offset = 0;
+    while offset < seg.len() {
+        let end = (offset + max_frag_data).min(seg.len());
+        let chunk = &seg[offset..end];
+        let more = end < seg.len();
+        let flags_frag = ((offset / 8) as u16) | if more { 0x2000 } else { 0 };
+        let total_len = (20 + chunk.len()) as u16;
+        let mut pkt = Vec::with_capacity(total_len as usize);
+        pkt.push(0x45);
+        pkt.push(0x00);
+        pkt.extend_from_slice(&total_len.to_be_bytes());
+        pkt.extend_from_slice(&ip_id.to_be_bytes());
+        pkt.extend_from_slice(&flags_frag.to_be_bytes());
+        pkt.push(64);
+        pkt.push(17);
+        pkt.extend_from_slice(&[0u8, 0u8]);
+        pkt.extend_from_slice(&src.octets());
+        pkt.extend_from_slice(&dst.octets());
+        let hdr_csum = finalize_checksum(sum_words(0, &pkt[..20]));
+        pkt[10..12].copy_from_slice(&hdr_csum.to_be_bytes());
+        pkt.extend_from_slice(chunk);
+        out.push(pkt);
+        offset = end;
+    }
+    out
+}
+
+/// Build RFC 8200 IPv6 fragments (Fragment Header next_header=44) for a UDP datagram larger than `mtu - 48`.
+fn fragment_udp_v6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+    mtu: usize,
+    frag_id: u32,
+) -> Vec<Vec<u8>> {
+    if payload.len() > 65_507 {
+        return Vec::new();
+    }
+    let max_frag_data = ((mtu.saturating_sub(48)) / 8) * 8;
+    if max_frag_data < 8 {
+        return Vec::new();
+    }
+    let seg = build_udp_segment_v6(src, dst, src_port, dst_port, payload);
+    let mut out = Vec::with_capacity((seg.len() + max_frag_data - 1) / max_frag_data);
+    let mut offset = 0;
+    while offset < seg.len() {
+        let end = (offset + max_frag_data).min(seg.len());
+        let chunk = &seg[offset..end];
+        let more = end < seg.len();
+        let frag_field = (((offset / 8) as u16) << 3) | if more { 0x0001 } else { 0 };
+        let payload_len = (8 + chunk.len()) as u16;
+        let mut pkt = Vec::with_capacity(48 + chunk.len());
+        pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+        pkt.extend_from_slice(&payload_len.to_be_bytes());
+        pkt.push(44); // Fragment Header
+        pkt.push(64); // Hop Limit
+        pkt.extend_from_slice(&src.octets());
+        pkt.extend_from_slice(&dst.octets());
+        pkt.push(17); // UDP
+        pkt.push(0);
+        pkt.extend_from_slice(&frag_field.to_be_bytes());
+        pkt.extend_from_slice(&frag_id.to_be_bytes());
+        pkt.extend_from_slice(chunk);
+        out.push(pkt);
+        offset = end;
+    }
+    out
 }
 
 fn to_smol_ip(ip: IpAddr) -> IpAddress {
@@ -324,13 +697,42 @@ fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>) {
     });
 }
 
+fn deliver_reassembled_udp(
+    sockets: &SocketSet<'_>,
+    relays: &mut [UdpRelayEntry],
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    payload: Vec<u8>,
+) {
+    for u in relays.iter_mut() {
+        if sockets.get::<UdpSocket>(u.handle).endpoint().port == dst_port {
+            u.last_active = StdInstant::now();
+            match u.to_client.try_send((src_ip, src_port, payload)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    u.dropped_rx += 1;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pump_udp_relays(
     sockets: &mut SocketSet<'_>,
     relays: &mut Vec<UdpRelayEntry>,
-    max_udp_v4: usize,
-    has_v6: bool,
+    tx_raw_fragments: &mut VecDeque<Vec<u8>>,
+    local_v4: Ipv4Addr,
+    local_v6: Option<Ipv6Addr>,
+    mtu: usize,
+    next_ip_id: &mut u16,
+    next_v6_frag_id: &mut u32,
 ) {
-    let max_udp_v6 = max_udp_v4.saturating_sub(20); // IPv6 header is 40B vs 20B IPv4
+    let max_udp_v4 = mtu.saturating_sub(28);
+    let max_udp_v6 = mtu.saturating_sub(48);
     relays.retain_mut(|u| {
         if u.to_client.is_closed() || u.last_active.elapsed() >= UDP_IDLE_TIMEOUT {
             sockets.remove(u.handle);
@@ -338,17 +740,18 @@ fn pump_udp_relays(
         }
 
         let mut client_disconnected = false;
-        while u.pending_tx.len() < UDP_BUF_SLOTS {
+        while u.pending_tx.len() < u.max_slots {
             match u.from_client.try_recv() {
                 Ok((dst_ip, dst_port, payload)) => {
-                    let limit = if dst_ip.is_ipv6() { max_udp_v6 } else { max_udp_v4 };
-                    if dst_ip.is_ipv6() && !has_v6 {
+                    if dst_ip.is_unspecified() || dst_port == 0 {
+                        u.dropped_tx += 1;
                         continue;
                     }
-                    if payload.len() <= limit {
-                        u.pending_tx.push_back((dst_ip, dst_port, payload));
-                        u.last_active = StdInstant::now();
+                    if dst_ip.is_ipv6() && local_v6.is_none() {
+                        continue;
                     }
+                    u.pending_tx.push_back((dst_ip, dst_port, payload));
+                    u.last_active = StdInstant::now();
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -359,14 +762,55 @@ fn pump_udp_relays(
         }
 
         let sock = sockets.get_mut::<UdpSocket>(u.handle);
-        while sock.can_send() {
-            let Some((dst_ip, dst_port, payload)) = u.pending_tx.pop_front() else {
-                break;
+        let src_port = sock.endpoint().port;
+        while let Some((dst_ip, dst_port, payload)) = u.pending_tx.pop_front() {
+            let needs_frag = match dst_ip {
+                IpAddr::V4(_) => payload.len() > max_udp_v4,
+                IpAddr::V6(_) => payload.len() > max_udp_v6,
             };
-            let ep = IpEndpoint::new(to_smol_ip(dst_ip), dst_port);
-            if sock.send_slice(&payload, ep).is_err() {
+            if needs_frag {
+                // Android TUN MTU is 9000, so apps routinely emit 1200-1500B UDP datagrams.
+                // Fragment cleanly to tunnel MTU instead of silently dropping them.
+                let frags = match dst_ip {
+                    IpAddr::V4(v4) => {
+                        let id = *next_ip_id;
+                        *next_ip_id = next_ip_id.wrapping_add(1);
+                        fragment_udp_v4(local_v4, v4, src_port, dst_port, &payload, mtu, id)
+                    }
+                    IpAddr::V6(v6) => {
+                        if let Some(src_v6) = local_v6 {
+                            let id = *next_v6_frag_id;
+                            *next_v6_frag_id = next_v6_frag_id.wrapping_add(1);
+                            fragment_udp_v6(src_v6, v6, src_port, dst_port, &payload, mtu, id)
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+                if frags.is_empty() {
+                    u.dropped_tx += 1;
+                } else {
+                    for pkt in frags {
+                        tx_raw_fragments.push_back(pkt);
+                    }
+                }
+                continue;
+            }
+            if !sock.can_send() {
                 u.pending_tx.push_front((dst_ip, dst_port, payload));
                 break;
+            }
+            let ep = IpEndpoint::new(to_smol_ip(dst_ip), dst_port);
+            match sock.send_slice(&payload, ep) {
+                Ok(()) => {}
+                Err(UdpSendError::BufferFull) => {
+                    u.pending_tx.push_front((dst_ip, dst_port, payload));
+                    break;
+                }
+                Err(UdpSendError::Unaddressable) => {
+                    // Drop only the bad datagram instead of head-of-line wedging the whole socket.
+                    u.dropped_tx += 1;
+                }
             }
         }
 
@@ -403,6 +847,18 @@ fn pump_udp_relays(
                 }
                 Err(_) => break,
             }
+        }
+
+        if (u.dropped_rx > 0 || u.dropped_tx > 0)
+            && u.last_warn.is_none_or(|t| t.elapsed() >= WARN_INTERVAL)
+        {
+            eprintln!(
+                "[alfredcore/netstack] UDP relay port={} drops: tx={} rx={}",
+                src_port, u.dropped_tx, u.dropped_rx
+            );
+            u.dropped_tx = 0;
+            u.dropped_rx = 0;
+            u.last_warn = Some(StdInstant::now());
         }
 
         if rx_closed || (client_disconnected && u.pending_tx.is_empty()) {
@@ -567,6 +1023,54 @@ fn pick_ephemeral(
     port
 }
 
+fn open_udp_entry(
+    sockets: &mut SocketSet<'_>,
+    bridges: &[BridgeEntry],
+    udp_relays: &mut Vec<UdpRelayEntry>,
+    dns_entries: &[DnsEntry],
+    next_ephemeral: &mut u16,
+    wake: &Arc<Notify>,
+    slots: usize,
+    bytes: usize,
+    chan_cap: usize,
+    reply: oneshot::Sender<Result<TunnelUdpSocket>>,
+) {
+    let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; slots], vec![0u8; bytes]);
+    let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; slots], vec![0u8; bytes]);
+    let mut sock = UdpSocket::new(rx_buf, tx_buf);
+    let local_port = pick_ephemeral(next_ephemeral, sockets, bridges, udp_relays, dns_entries);
+    if let Err(err) = sock.bind(local_port) {
+        let _ = reply.send(Err(anyhow!("smoltcp UDP relay bind failed: {err:?}")));
+        return;
+    }
+    let (tx_in, rx_in) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(chan_cap);
+    let (tx_out, rx_out) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(chan_cap);
+    let handle = sockets.add(sock);
+    if reply
+        .send(Ok(TunnelUdpSocket {
+            tx: tx_in,
+            rx: rx_out,
+            wake: Arc::clone(wake),
+        }))
+        .is_err()
+    {
+        sockets.remove(handle);
+        return;
+    }
+    udp_relays.push(UdpRelayEntry {
+        handle,
+        from_client: rx_in,
+        to_client: tx_out,
+        pending_tx: VecDeque::new(),
+        pending_rx: None,
+        max_slots: slots,
+        last_active: StdInstant::now(),
+        dropped_rx: 0,
+        dropped_tx: 0,
+        last_warn: None,
+    });
+}
+
 /// Run the background dual-stack `smoltcp` poll loop bridging `SOCKS5` TCP, UDP, and DNS to `boringtun`.
 pub async fn run_stack_loop(
     ipv4: String,
@@ -577,19 +1081,38 @@ pub async fn run_stack_loop(
     mut req_rx: mpsc::Receiver<TunnelRequest>,
 ) -> Result<()> {
     let clamped_mtu = mtu.clamp(576, 1420);
-    let max_udp_v4 = clamped_mtu.saturating_sub(28);
     let mut device = TunnelDevice::new(clamped_mtu);
     let (mut iface, has_v6) = create_interface(&mut device, &ipv4, ipv6.as_deref())?;
+    let local_v4 = iface
+        .ipv4_addr()
+        .map(|a| {
+            let b = a.as_bytes();
+            Ipv4Addr::new(b[0], b[1], b[2], b[3])
+        })
+        .ok_or_else(|| anyhow!("missing local IPv4 address on interface"))?;
+    let local_v6 = if has_v6 {
+        ipv6.as_deref()
+            .map(|s| s.split('/').next().unwrap_or(s).trim())
+            .and_then(|s| Ipv6Addr::from_str(s).ok())
+    } else {
+        None
+    };
+
     let mut sockets = SocketSet::new(vec![]);
     let mut bridges: Vec<BridgeEntry> = Vec::new();
     let mut udp_relays: Vec<UdpRelayEntry> = Vec::new();
     let mut dns_entries: Vec<DnsEntry> = Vec::new();
+    let mut reassembler = UdpReassembler::new();
+    let wake = Arc::new(Notify::new());
     let mut next_ephemeral: u16 = 40000;
     let mut next_tx_id: u16 = 1;
+    let mut next_ip_id: u16 = 1;
+    let mut next_v6_frag_id: u32 = 1;
     let mut tick = tokio::time::interval(Duration::from_millis(4));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     eprintln!(
-        "[alfredcore/netstack] smoltcp dual-stack bridge ready (ipv4={ipv4}/32, ipv6={}, mtu={clamped_mtu})",
+        "[alfredcore/netstack] smoltcp dual-stack bridge ready (ipv4={ipv4}/32, ipv6={}, mtu={clamped_mtu}, udp_buf={UDP_BUF_SLOTS}/{UDP_BUF_BYTES}B)",
         if has_v6 { ipv6.as_deref().unwrap_or("on") } else { "off" }
     );
 
@@ -632,29 +1155,32 @@ pub async fn run_stack_loop(
                         }
                     }
                     TunnelRequest::OpenUdp { reply } => {
-                        let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; UDP_BUF_SLOTS], vec![0u8; UDP_BUF_BYTES]);
-                        let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; UDP_BUF_SLOTS], vec![0u8; UDP_BUF_BYTES]);
-                        let mut sock = UdpSocket::new(rx_buf, tx_buf);
-                        let local_port = pick_ephemeral(&mut next_ephemeral, &sockets, &bridges, &udp_relays, &dns_entries);
-                        if let Err(err) = sock.bind(local_port) {
-                            let _ = reply.send(Err(anyhow!("smoltcp UDP relay bind failed: {err:?}")));
-                            continue;
-                        }
-                        let (tx_in, rx_in) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(256);
-                        let (tx_out, rx_out) = mpsc::channel::<(IpAddr, u16, Vec<u8>)>(256);
-                        let handle = sockets.add(sock);
-                        if reply.send(Ok(TunnelUdpSocket { tx: tx_in, rx: rx_out })).is_err() {
-                            sockets.remove(handle);
-                            continue;
-                        }
-                        udp_relays.push(UdpRelayEntry {
-                            handle,
-                            from_client: rx_in,
-                            to_client: tx_out,
-                            pending_tx: VecDeque::new(),
-                            pending_rx: None,
-                            last_active: StdInstant::now(),
-                        });
+                        open_udp_entry(
+                            &mut sockets,
+                            &bridges,
+                            &mut udp_relays,
+                            &dns_entries,
+                            &mut next_ephemeral,
+                            &wake,
+                            UDP_BUF_SLOTS,
+                            UDP_BUF_BYTES,
+                            UDP_CHAN_CAP,
+                            reply,
+                        );
+                    }
+                    TunnelRequest::OpenUdpLarge { reply } => {
+                        open_udp_entry(
+                            &mut sockets,
+                            &bridges,
+                            &mut udp_relays,
+                            &dns_entries,
+                            &mut next_ephemeral,
+                            &wake,
+                            WOW_UDP_BUF_SLOTS,
+                            WOW_UDP_BUF_BYTES,
+                            WOW_UDP_CHAN_CAP,
+                            reply,
+                        );
                     }
                     TunnelRequest::ResolveA { domain, dns_server, reply } => {
                         let tx_id = next_tx_id;
@@ -693,17 +1219,67 @@ pub async fn run_stack_loop(
                     }
                 }
             }
-            Some(pkt) = rx_from_wg.recv() => {
-                device.push_rx(pkt);
-                for _ in 0..128 {
-                    match rx_from_wg.try_recv() {
-                        Ok(more) => device.push_rx(more),
-                        Err(_) => break,
+            Some(first_pkt) = rx_from_wg.recv() => {
+                // Drain bursts in chunks of 32 so smoltcp ring buffers are emptied frequently and never overflow.
+                let mut pending = Some(first_pkt);
+                let mut total_processed = 0usize;
+                while total_processed < 256 {
+                    let mut chunk_count = 0usize;
+                    while chunk_count < 32 {
+                        let pkt = match pending.take() {
+                            Some(p) => p,
+                            None => match rx_from_wg.try_recv() {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            },
+                        };
+                        chunk_count += 1;
+                        total_processed += 1;
+                        match reassembler.feed(&pkt) {
+                            FeedOutcome::NotFragmented => device.push_rx(pkt),
+                            FeedOutcome::Consumed => {}
+                            FeedOutcome::Reassembled { src_ip, src_port, dst_port, payload } => {
+                                deliver_reassembled_udp(&sockets, &mut udp_relays, src_ip, src_port, dst_port, payload);
+                            }
+                        }
+                    }
+                    if chunk_count == 0 {
+                        break;
+                    }
+                    let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
+                    pump_dns(&mut sockets, &mut dns_entries);
+                    pump_udp_relays(
+                        &mut sockets,
+                        &mut udp_relays,
+                        &mut device.tx_queue,
+                        local_v4,
+                        local_v6,
+                        clamped_mtu,
+                        &mut next_ip_id,
+                        &mut next_v6_frag_id,
+                    );
+                    pump_bridges(&mut sockets, &mut bridges);
+                    let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
+                    if !flush_tx(&mut device, &tx_to_wg).await {
+                        return Ok(());
+                    }
+                    if chunk_count < 32 {
+                        break;
                     }
                 }
-                let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
-                pump_dns(&mut sockets, &mut dns_entries);
-                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_v4, has_v6);
+            }
+            _ = wake.notified() => {
+                // Immediate outbound wakeup: eliminates the 0-4ms tick jitter on VoIP/call/game UDP packets.
+                pump_udp_relays(
+                    &mut sockets,
+                    &mut udp_relays,
+                    &mut device.tx_queue,
+                    local_v4,
+                    local_v6,
+                    clamped_mtu,
+                    &mut next_ip_id,
+                    &mut next_v6_frag_id,
+                );
                 pump_bridges(&mut sockets, &mut bridges);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 if !flush_tx(&mut device, &tx_to_wg).await {
@@ -711,11 +1287,30 @@ pub async fn run_stack_loop(
                 }
             }
             _ = tick.tick(), if !bridges.is_empty() || !dns_entries.is_empty() || !udp_relays.is_empty() => {
-                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_v4, has_v6);
+                pump_udp_relays(
+                    &mut sockets,
+                    &mut udp_relays,
+                    &mut device.tx_queue,
+                    local_v4,
+                    local_v6,
+                    clamped_mtu,
+                    &mut next_ip_id,
+                    &mut next_v6_frag_id,
+                );
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 pump_dns(&mut sockets, &mut dns_entries);
-                pump_udp_relays(&mut sockets, &mut udp_relays, max_udp_v4, has_v6);
+                pump_udp_relays(
+                    &mut sockets,
+                    &mut udp_relays,
+                    &mut device.tx_queue,
+                    local_v4,
+                    local_v6,
+                    clamped_mtu,
+                    &mut next_ip_id,
+                    &mut next_v6_frag_id,
+                );
                 pump_bridges(&mut sockets, &mut bridges);
+                let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
                 if !flush_tx(&mut device, &tx_to_wg).await {
                     return Ok(());
                 }
@@ -760,5 +1355,105 @@ mod tests {
         ]);
         assert_eq!(parse_dns_response_a(&resp, 0x1234), Some(Ipv4Addr::new(1, 2, 3, 4)));
         assert_eq!(parse_dns_response_a(&resp, 0x9999), None);
+    }
+
+    #[test]
+    fn ipv4_udp_fragment_and_out_of_order_reassemble_roundtrip() {
+        let src = Ipv4Addr::new(172, 16, 0, 2);
+        let dst = Ipv4Addr::new(149, 154, 167, 50);
+        let payload: Vec<u8> = (0..3123).map(|i| (i % 251) as u8).collect();
+        let frags = fragment_udp_v4(src, dst, 40001, 599, &payload, 1280, 0x4242);
+        assert!(frags.len() >= 3);
+        assert!(frags.iter().all(|f| f.len() <= 1280));
+        // Verify IPv4 header checksums
+        for f in &frags {
+            assert_eq!(finalize_checksum(sum_words(0, &f[..20])), 0);
+        }
+        let mut reasm = UdpReassembler::new();
+        // Feed in reverse order to test out-of-order reassembly.
+        let mut out = None;
+        for f in frags.into_iter().rev() {
+            match reasm.feed(&f) {
+                FeedOutcome::Consumed => {}
+                FeedOutcome::Reassembled { src_ip, src_port, dst_port, payload: got } => {
+                    out = Some((src_ip, src_port, dst_port, got));
+                }
+                FeedOutcome::NotFragmented => panic!("expected fragmented IPv4 packet"),
+            }
+        }
+        let (got_ip, got_sp, got_dp, got_payload) = out.expect("expected reassembled datagram");
+        assert_eq!(got_ip, IpAddr::V4(src));
+        assert_eq!(got_sp, 40001);
+        assert_eq!(got_dp, 599);
+        assert_eq!(got_payload, payload);
+    }
+
+    #[test]
+    fn ipv6_udp_fragment_and_reassemble_roundtrip() {
+        let src: Ipv6Addr = "2606:4700:110:8a36::2".parse().unwrap();
+        let dst: Ipv6Addr = "2001:b28:f23d:f001::a".parse().unwrap();
+        let payload: Vec<u8> = (0..2601).map(|i| ((i * 7) % 256) as u8).collect();
+        let frags = fragment_udp_v6(src, dst, 40002, 1400, &payload, 1280, 0xCAFE_BABE);
+        assert!(frags.len() >= 3);
+        assert!(frags.iter().all(|f| f.len() <= 1280 && f[6] == 44));
+        let mut reasm = UdpReassembler::new();
+        let mut out = None;
+        for f in frags {
+            match reasm.feed(&f) {
+                FeedOutcome::Consumed => {}
+                FeedOutcome::Reassembled { src_ip, src_port, dst_port, payload: got } => {
+                    out = Some((src_ip, src_port, dst_port, got));
+                }
+                FeedOutcome::NotFragmented => panic!("expected fragmented IPv6 packet"),
+            }
+        }
+        let (got_ip, got_sp, got_dp, got_payload) = out.expect("expected reassembled IPv6 datagram");
+        assert_eq!(got_ip, IpAddr::V6(src));
+        assert_eq!(got_sp, 40002);
+        assert_eq!(got_dp, 1400);
+        assert_eq!(got_payload, payload);
+    }
+
+    #[test]
+    fn unaddressable_udp_packet_does_not_wedge_relay() {
+        let mut sockets = SocketSet::new(vec![]);
+        let wake = Arc::new(Notify::new());
+        let (tx_in, rx_in) = mpsc::channel(16);
+        let (tx_out, _rx_out) = mpsc::channel(16);
+        let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 8], vec![0u8; 4096]);
+        let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 8], vec![0u8; 4096]);
+        let mut sock = UdpSocket::new(rx_buf, tx_buf);
+        sock.bind(40010).unwrap();
+        let handle = sockets.add(sock);
+        let mut relays = vec![UdpRelayEntry {
+            handle,
+            from_client: rx_in,
+            to_client: tx_out,
+            pending_tx: VecDeque::new(),
+            pending_rx: None,
+            max_slots: 8,
+            last_active: StdInstant::now(),
+            dropped_rx: 0,
+            dropped_tx: 0,
+            last_warn: None,
+        }];
+        let _ = wake;
+        tx_in.try_send((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1234, b"bad".to_vec())).unwrap();
+        tx_in.try_send((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53, b"ok".to_vec())).unwrap();
+        let mut raw_frags = VecDeque::new();
+        let mut ip_id = 1u16;
+        let mut v6_id = 1u32;
+        pump_udp_relays(
+            &mut sockets,
+            &mut relays,
+            &mut raw_frags,
+            Ipv4Addr::new(172, 16, 0, 2),
+            None,
+            1280,
+            &mut ip_id,
+            &mut v6_id,
+        );
+        assert!(relays[0].pending_tx.is_empty());
+        assert_eq!(relays[0].dropped_tx, 1);
     }
 }

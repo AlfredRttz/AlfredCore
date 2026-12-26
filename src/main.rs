@@ -341,8 +341,8 @@ async fn main() -> Result<()> {
         let outer_mtu = 1320usize;
         let inner_mtu = 1220usize;
 
-        let (tx_outer_stack_to_wg, rx_outer_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
-        let (tx_outer_wg_to_stack, rx_outer_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+        let (tx_outer_stack_to_wg, rx_outer_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+        let (tx_outer_wg_to_stack, rx_outer_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
         let (outer_req_tx, outer_req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(64);
         let outer_ipv4 = id.ipv4.clone();
         let work_dir = cli.work_dir.clone();
@@ -380,16 +380,16 @@ async fn main() -> Result<()> {
 
         let (udp_reply_tx, udp_reply_rx) = tokio::sync::oneshot::channel();
         outer_req_tx
-            .send(netstack::TunnelRequest::OpenUdp { reply: udp_reply_tx })
+            .send(netstack::TunnelRequest::OpenUdpLarge { reply: udp_reply_tx })
             .await
-            .map_err(|_| anyhow!("outer netstack failed to accept OpenUdp"))?;
+            .map_err(|_| anyhow!("outer netstack failed to accept OpenUdpLarge"))?;
         let outer_udp = tokio::time::timeout(Duration::from_secs(5), udp_reply_rx)
             .await
             .map_err(|_| anyhow!("timeout opening outer UDP relay"))??
             .map_err(|e| anyhow!("outer UDP relay error: {e:#}"))?;
 
-        let (tx_inner_stack_to_wg, rx_inner_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
-        let (tx_inner_wg_to_stack, rx_inner_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+        let (tx_inner_stack_to_wg, rx_inner_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+        let (tx_inner_wg_to_stack, rx_inner_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
         let (inner_req_tx, inner_req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(256);
         let inner_ipv4 = inner_id.ipv4.clone();
 
@@ -451,8 +451,8 @@ async fn main() -> Result<()> {
         return exit_code;
     }
 
-    let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
-    let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+    let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+    let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
     let (req_tx, req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(256);
     let ipv4 = id.ipv4.clone();
     let allow_v6 = !cli.ip.eq_ignore_ascii_case("v4") && !id.ipv6.trim().is_empty();

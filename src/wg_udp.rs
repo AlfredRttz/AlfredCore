@@ -15,10 +15,59 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 const MAX_PACKET: usize = 2048;
-const RACE_GROUP_SIZE: usize = 3;
+const RACE_GROUP_SIZE: usize = 4;
 const RACE_TIMEOUT: Duration = Duration::from_millis(3500);
-const IDLE_RECONNECT_TIMEOUT: Duration = Duration::from_secs(22);
-const IDLE_SILENT_REKEY_TIMEOUT: Duration = Duration::from_secs(90);
+const ACTIVE_TX_PROBE_AFTER: Duration = Duration::from_secs(20);
+const IDLE_PROBE_AFTER: Duration = Duration::from_secs(75);
+const PROBE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const WG_UDP_BUF_BYTES: usize = 2 * 1024 * 1024;
+const BATCH_SIZE: usize = 64;
+const WARN_INTERVAL: Duration = Duration::from_secs(5);
+const ENOBUFS_ERRNO: i32 = 105;
+
+/// Raise OS `SO_RCVBUF` and `SO_SNDBUF` on Linux/Android UDP sockets to avoid burst packet drops.
+/// Linux/Android silently clamps to `net.core.{r,w}mem_max` without requiring root.
+pub fn tune_udp_socket(sock: &UdpSocket, buf_bytes: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::ffi::c_void;
+        use std::os::unix::io::AsRawFd;
+        const SOL_SOCKET: i32 = 1;
+        const SO_SNDBUF: i32 = 7;
+        const SO_RCVBUF: i32 = 8;
+        extern "C" {
+            fn setsockopt(
+                socket: i32,
+                level: i32,
+                name: i32,
+                value: *const c_void,
+                option_len: u32,
+            ) -> i32;
+        }
+        let fd = sock.as_raw_fd();
+        let val = buf_bytes.min(i32::MAX as usize) as i32;
+        let len = std::mem::size_of::<i32>() as u32;
+        unsafe {
+            let _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &val as *const i32 as *const c_void, len);
+            let _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val as *const i32 as *const c_void, len);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (sock, buf_bytes);
+    }
+}
+
+async fn send_udp_resilient(sock: &UdpSocket, pkt: &[u8]) -> std::io::Result<()> {
+    match sock.send(pkt).await {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::WouldBlock || err.raw_os_error() == Some(ENOBUFS_ERRNO) => {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            sock.send(pkt).await.map(|_| ())
+        }
+        Err(err) => Err(err),
+    }
+}
 
 /// Inject Cloudflare WARP's 3-byte `reserved` client_id into WireGuard message header bytes [1..4].
 pub fn apply_reserved(packet: &mut [u8], reserved: [u8; 3]) {
@@ -100,6 +149,7 @@ async fn attempt_handshake(
 ) -> Option<HandshakeWinner> {
     let mut tunn = build_tunnel(&identity, keepalive_secs, index).ok()?;
     let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    tune_udp_socket(&socket, WG_UDP_BUF_BYTES);
     socket.connect(endpoint).await.ok()?;
 
     // Standards-compatible pre-handshake decoy burst with jittered spacing (breaks static first-packet DPI).
@@ -116,15 +166,14 @@ async fn attempt_handshake(
     let mut dst = vec![0u8; MAX_PACKET];
     let init = match tunn.format_handshake_initiation(&mut dst, false) {
         TunnResult::WriteToNetwork(p) => {
-            let mut out = p.to_vec();
-            apply_reserved(&mut out, identity.reserved);
-            out
+            apply_reserved(p, identity.reserved);
+            p.to_vec()
         }
         _ => return None,
     };
 
     let start = Instant::now();
-    socket.send(&init).await.ok()?;
+    send_udp_resilient(&socket, &init).await.ok()?;
 
     let mut recv_buf = vec![0u8; MAX_PACKET];
     let deadline = Instant::now() + RACE_TIMEOUT;
@@ -140,13 +189,11 @@ async fn attempt_handshake(
                 match tunn.decapsulate(None, pkt, &mut dst) {
                     TunnResult::WriteToNetwork(reply) => {
                         let mut initial_replies = Vec::new();
-                        let mut first = reply.to_vec();
-                        apply_reserved(&mut first, identity.reserved);
-                        initial_replies.push(first);
+                        apply_reserved(reply, identity.reserved);
+                        initial_replies.push(reply.to_vec());
                         while let TunnResult::WriteToNetwork(q) = tunn.decapsulate(None, &[], &mut dst) {
-                            let mut qout = q.to_vec();
-                            apply_reserved(&mut qout, identity.reserved);
-                            initial_replies.push(qout);
+                            apply_reserved(q, identity.reserved);
+                            initial_replies.push(q.to_vec());
                         }
                         return Some(HandshakeWinner {
                             endpoint,
@@ -176,7 +223,7 @@ async fn attempt_handshake(
     }
 }
 
-/// Race a wave of up to 3 candidate endpoints concurrently (Happy Eyeballs) and return the first verified winner.
+/// Race a wave of up to 4 candidate endpoints concurrently (Happy Eyeballs) and return the first verified winner.
 async fn race_wave(
     identity: &Arc<WarpIdentity>,
     candidates: &[SocketAddr],
@@ -203,10 +250,11 @@ async fn race_wave(
 }
 
 /// Run the real WireGuard (Noise_IKpsk2) UDP transport against Cloudflare WARP:
-/// - Parallel Happy Eyeballs racing (3 endpoints at once) for 3x-5x faster connects
-/// - Fresh ephemeral source port per race (avoids per-5-tuple throttling)
-/// - Rotating anti-DPI decoy strategy (`junk` -> `clean` -> `quic-decoy` -> `dtls-decoy`)
-/// - Jittered keepalive (15..22s) to defeat periodic keepalive fingerprinting
+/// - Parallel Happy Eyeballs racing (4 endpoints at once across diverse ports/prefixes)
+/// - Tuned 2 MB OS UDP socket buffers + ENOBUFS retry + zero-alloc in-place TX headers
+/// - In-place 2-way handshake liveness probe before abandoning a healthy endpoint
+/// - Rotating anti-DPI decoy bursts (`junk` -> `stun-decoy` -> `clean` -> `quic-decoy` -> `dtls-decoy`)
+/// - Jittered keepalive (14..=19s) to keep carrier CGNAT pinholes alive without periodic fingerprints
 /// - Caches winning endpoint to `alfredcore_state.json` for fast future connects
 pub async fn run_udp_session(
     identity: Arc<WarpIdentity>,
@@ -223,23 +271,31 @@ pub async fn run_udp_session(
 
     if obfs.uses_padding() || obfs.uses_quic_mimic() {
         eprintln!(
-            "[alfredcore/wg] anti-DPI active (obfs={obfs:?}: rotating decoy bursts + reserved bytes + jittered keepalive + fresh ports)"
+            "[alfredcore/wg] anti-DPI active (obfs={obfs:?}: rotating decoy bursts + reserved bytes + jittered keepalive + tuned UDP buffers)"
         );
     }
 
     let mut wave: usize = 0;
     let mut idx_counter: u32 = 1;
+    let mut last_good: Option<SocketAddr> = None;
     loop {
         let (decoy, decoy_label) = decoy_for_wave(obfs, wave);
-        let start = (wave * RACE_GROUP_SIZE) % endpoints.len();
         let mut group = Vec::with_capacity(RACE_GROUP_SIZE);
-        for offset in 0..RACE_GROUP_SIZE.min(endpoints.len()) {
+        if let Some(prev) = last_good.take() {
+            // Give the previously healthy endpoint one immediate retry alongside fresh alternates.
+            group.push(prev);
+        }
+        let start = (wave * RACE_GROUP_SIZE) % endpoints.len();
+        for offset in 0..endpoints.len() {
+            if group.len() >= RACE_GROUP_SIZE {
+                break;
+            }
             let ep = endpoints[(start + offset) % endpoints.len()];
             if !group.contains(&ep) {
                 group.push(ep);
             }
         }
-        let keepalive_secs = random_keepalive_secs(15, 22);
+        let keepalive_secs = random_keepalive_secs(14, 19);
         eprintln!(
             "[alfredcore/wg] racing {} endpoints (wave={}, mode={decoy_label}, ka={keepalive_secs}s): {:?}",
             group.len(),
@@ -256,17 +312,19 @@ pub async fn run_udp_session(
             continue;
         };
 
+        let win_ep = winner.endpoint;
         eprintln!(
             "[alfredcore/wg] handshake established -> {} ({} ms, mode={}, tunnel IP: {})",
-            winner.endpoint, winner.rtt_ms, winner.decoy_label, identity.ipv4
+            win_ep, winner.rtt_ms, winner.decoy_label, identity.ipv4
         );
         // Persist winning endpoint so next startup tries it first.
         let mut st = CoreState::load(&work_dir);
-        st.last_endpoint = Some(winner.endpoint.to_string());
+        st.last_endpoint = Some(win_ep.to_string());
         st.last_latency_ms = Some(winner.rtt_ms);
         st.protocol = Some(protocol.clone());
         st.save(&work_dir);
 
+        let established_at = Instant::now();
         match run_established(
             &identity,
             winner,
@@ -277,9 +335,12 @@ pub async fn run_udp_session(
         {
             SessionEnd::Stopped => return Ok(()),
             SessionEnd::Reconnect(reason) => {
+                if established_at.elapsed() >= Duration::from_secs(30) {
+                    last_good = Some(win_ep);
+                }
                 eprintln!("[alfredcore/wg] reconnecting ({reason})");
                 wave = wave.wrapping_add(1);
-                tokio::time::sleep(Duration::from_millis(random_jitter_ms(100, 250))).await;
+                tokio::time::sleep(Duration::from_millis(random_jitter_ms(80, 200))).await;
             }
         }
     }
@@ -297,7 +358,7 @@ async fn run_established(
     rx_to_stack: &mpsc::Sender<Vec<u8>>,
 ) -> SessionEnd {
     for pkt in w.initial_replies.drain(..) {
-        if let Err(err) = w.socket.send(&pkt).await {
+        if let Err(err) = send_udp_resilient(&w.socket, &pkt).await {
             eprintln!("[alfredcore/wg] initial reply send error: {err}");
             return SessionEnd::Reconnect("initial reply send error");
         }
@@ -307,8 +368,14 @@ async fn run_established(
     let mut recv_buf = vec![0u8; MAX_PACKET];
     let mut last_rx = Instant::now();
     let mut last_tx_data = Option::<Instant>::None;
+    let mut probe_sent_at = Option::<Instant>::None;
     let mut consecutive_udp_errs: u32 = 0;
-    let mut timer = tokio::time::interval(Duration::from_secs(1));
+    let mut rx_queue_drops: u64 = 0;
+    let mut decap_errs: u64 = 0;
+    let mut encap_errs: u64 = 0;
+    let mut last_warn: Option<Instant> = None;
+    let mut timer = tokio::time::interval(Duration::from_millis(250));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -318,20 +385,19 @@ async fn run_established(
                 };
                 last_tx_data = Some(Instant::now());
                 let mut cur = Some(first_pkt);
-                for _ in 0..32 {
+                for _ in 0..BATCH_SIZE {
                     let Some(ip_pkt) = cur.take() else { break; };
                     match w.tunn.encapsulate(&ip_pkt, &mut dst) {
                         TunnResult::WriteToNetwork(pkt) => {
-                            let mut out = pkt.to_vec();
-                            apply_reserved(&mut out, identity.reserved);
-                            if let Err(err) = w.socket.send(&out).await {
+                            apply_reserved(pkt, identity.reserved);
+                            if let Err(err) = send_udp_resilient(&w.socket, pkt).await {
                                 if matches!(err.kind(), ErrorKind::NetworkUnreachable | ErrorKind::ConnectionRefused) {
                                     return SessionEnd::Reconnect("UDP path unreachable");
                                 }
                             }
                         }
-                        TunnResult::Err(err) => {
-                            eprintln!("[alfredcore/wg] encap error: {err:?}");
+                        TunnResult::Err(_) => {
+                            encap_errs += 1;
                         }
                         _ => {}
                     }
@@ -339,20 +405,35 @@ async fn run_established(
                 }
             }
             _ = timer.tick() => {
-                let active_tx = last_tx_data.is_some_and(|t| t.elapsed() < IDLE_RECONNECT_TIMEOUT);
-                if active_tx && last_rx.elapsed() >= IDLE_RECONNECT_TIMEOUT {
-                    return SessionEnd::Reconnect("tunnel stalled (no RX)");
+                if let Some(sent_at) = probe_sent_at {
+                    if last_rx > sent_at {
+                        probe_sent_at = None;
+                    } else if sent_at.elapsed() >= PROBE_REPLY_TIMEOUT {
+                        return SessionEnd::Reconnect("liveness probe timeout");
+                    }
+                } else {
+                    let active_tx = last_tx_data.is_some_and(|t| t.elapsed() < ACTIVE_TX_PROBE_AFTER);
+                    let need_probe = (active_tx && last_rx.elapsed() >= ACTIVE_TX_PROBE_AFTER)
+                        || last_rx.elapsed() >= IDLE_PROBE_AFTER;
+                    if need_probe {
+                        // WireGuard persistent keepalive is one-way; send a real 2-way handshake
+                        // initiation on the same socket before giving up on a healthy endpoint.
+                        if let TunnResult::WriteToNetwork(pkt) = w.tunn.format_handshake_initiation(&mut dst, true) {
+                            apply_reserved(pkt, identity.reserved);
+                            if let Err(err) = send_udp_resilient(&w.socket, pkt).await {
+                                if matches!(err.kind(), ErrorKind::NetworkUnreachable | ErrorKind::ConnectionRefused) {
+                                    return SessionEnd::Reconnect("liveness probe UDP unreachable");
+                                }
+                            }
+                            probe_sent_at = Some(Instant::now());
+                        }
+                    }
                 }
-                // Even while idle (screen off for hours / Wi-Fi <-> 4G switch / carrier NAT drop),
-                // proactively re-handshake if nothing has been received for 90s.
-                if last_rx.elapsed() >= IDLE_SILENT_REKEY_TIMEOUT {
-                    return SessionEnd::Reconnect("idle liveness timeout (90s no RX)");
-                }
+
                 match w.tunn.update_timers(&mut dst) {
                     TunnResult::WriteToNetwork(pkt) => {
-                        let mut out = pkt.to_vec();
-                        apply_reserved(&mut out, identity.reserved);
-                        if let Err(err) = w.socket.send(&out).await {
+                        apply_reserved(pkt, identity.reserved);
+                        if let Err(err) = send_udp_resilient(&w.socket, pkt).await {
                             if matches!(err.kind(), ErrorKind::NetworkUnreachable | ErrorKind::ConnectionRefused) {
                                 return SessionEnd::Reconnect("timer UDP unreachable");
                             }
@@ -364,13 +445,25 @@ async fn run_established(
                     }
                     _ => {}
                 }
+
+                if (rx_queue_drops > 0 || decap_errs > 0 || encap_errs > 0)
+                    && last_warn.is_none_or(|t| t.elapsed() >= WARN_INTERVAL)
+                {
+                    eprintln!(
+                        "[alfredcore/wg] stats warning: rx_drops={rx_queue_drops} decap_err={decap_errs} encap_err={encap_errs}"
+                    );
+                    rx_queue_drops = 0;
+                    decap_errs = 0;
+                    encap_errs = 0;
+                    last_warn = Some(Instant::now());
+                }
             }
             res = w.socket.recv(&mut recv_buf) => {
                 match res {
                     Ok(first_n) if first_n > 0 => {
                         consecutive_udp_errs = 0;
                         let mut batch_n = Some(first_n);
-                        for _ in 0..32 {
+                        for _ in 0..BATCH_SIZE {
                             let Some(n) = batch_n.take() else { break; };
                             if n > 0 {
                                 let pkt = &mut recv_buf[..n];
@@ -378,22 +471,22 @@ async fn run_established(
                                 match w.tunn.decapsulate(None, pkt, &mut dst) {
                                     TunnResult::WriteToNetwork(reply) => {
                                         last_rx = Instant::now();
-                                        let mut out = reply.to_vec();
-                                        apply_reserved(&mut out, identity.reserved);
-                                        let _ = w.socket.send(&out).await;
+                                        probe_sent_at = None;
+                                        apply_reserved(reply, identity.reserved);
+                                        let _ = send_udp_resilient(&w.socket, reply).await;
                                         while let TunnResult::WriteToNetwork(q) = w.tunn.decapsulate(None, &[], &mut dst) {
-                                            let mut qout = q.to_vec();
-                                            apply_reserved(&mut qout, identity.reserved);
-                                            let _ = w.socket.send(&qout).await;
+                                            apply_reserved(q, identity.reserved);
+                                            let _ = send_udp_resilient(&w.socket, q).await;
                                         }
                                     }
                                     TunnResult::WriteToTunnelV4(ip_pkt, _)
                                     | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
                                         last_rx = Instant::now();
+                                        probe_sent_at = None;
                                         match rx_to_stack.try_send(ip_pkt.to_vec()) {
                                             Ok(()) => {}
                                             Err(mpsc::error::TrySendError::Full(_)) => {
-                                                eprintln!("[alfredcore/wg] warning: netstack RX queue full");
+                                                rx_queue_drops += 1;
                                             }
                                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                                 return SessionEnd::Stopped;
@@ -402,9 +495,10 @@ async fn run_established(
                                     }
                                     TunnResult::Done => {
                                         last_rx = Instant::now();
+                                        probe_sent_at = None;
                                     }
-                                    TunnResult::Err(err) => {
-                                        eprintln!("[alfredcore/wg] decap error: {err:?}");
+                                    TunnResult::Err(_) => {
+                                        decap_errs += 1;
                                     }
                                 }
                             }
@@ -417,13 +511,16 @@ async fn run_established(
                     }
                     Ok(_) => {}
                     Err(err) => {
+                        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+                            continue;
+                        }
                         consecutive_udp_errs += 1;
                         if matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::NetworkUnreachable)
-                            || consecutive_udp_errs >= 3
+                            || consecutive_udp_errs >= 5
                         {
                             return SessionEnd::Reconnect("repeated UDP recv error");
                         }
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
@@ -453,5 +550,28 @@ mod tests {
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 2).0, None);
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 3).0, Some(DecoyKind::QuicLike));
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 4).0, Some(DecoyKind::DtlsLike));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn tune_udp_socket_succeeds_and_raises_buffer() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tune_udp_socket(&sock, 1024 * 1024);
+        use std::ffi::c_void;
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn getsockopt(
+                socket: i32,
+                level: i32,
+                name: i32,
+                value: *mut c_void,
+                option_len: *mut u32,
+            ) -> i32;
+        }
+        let mut val: i32 = 0;
+        let mut len: u32 = std::mem::size_of::<i32>() as u32;
+        let rc = unsafe { getsockopt(sock.as_raw_fd(), 1, 8, &mut val as *mut i32 as *mut c_void, &mut len) };
+        assert_eq!(rc, 0);
+        assert!(val >= 128 * 1024, "unexpected SO_RCVBUF={val}");
     }
 }

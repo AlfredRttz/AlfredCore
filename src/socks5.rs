@@ -1,15 +1,22 @@
 use crate::alfred_proto;
 use crate::netstack::TunnelRequest;
+use crate::wg_udp::tune_udp_socket;
 use anyhow::{anyhow, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCAL_UDP_BUF_BYTES: usize = 1024 * 1024;
+const UDP_RECV_BUF_BYTES: usize = 65_536;
+const UDP_BATCH_SIZE: usize = 32;
+const MAX_PENDING_DNS_HOSTS: usize = 64;
+const MAX_PENDING_DNS_PKTS_PER_HOST: usize = 16;
+const WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub enum UpstreamMode {
@@ -172,6 +179,7 @@ async fn handle_udp_associate(
     let local_udp = UdpSocket::bind("127.0.0.1:0")
         .await
         .context("bind local SOCKS5 UDP relay failed")?;
+    tune_udp_socket(&local_udp, LOCAL_UDP_BUF_BYTES);
     let relay_port = local_udp.local_addr()?.port();
 
     let (tx, rx) = oneshot::channel();
@@ -196,10 +204,15 @@ async fn handle_udp_associate(
         .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, p[0], p[1]])
         .await?;
 
-    let mut recv_buf = vec![0u8; 2048];
+    let mut recv_buf = vec![0u8; UDP_RECV_BUF_BYTES];
     let mut ctrl_buf = [0u8; 16];
     let mut client_udp_addr: Option<SocketAddr> = None;
     let mut dns_cache: HashMap<String, IpAddr> = HashMap::new();
+    let mut pending_dns: HashSet<String> = HashSet::new();
+    let mut pending_packets: HashMap<String, VecDeque<(u16, Vec<u8>)>> = HashMap::new();
+    let (dns_done_tx, mut dns_done_rx) = mpsc::channel::<(String, Option<Ipv4Addr>)>(64);
+    let mut dropped_tx: u64 = 0;
+    let mut last_warn: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -209,61 +222,129 @@ async fn handle_udp_associate(
                     Ok(_) => {}
                 }
             }
-            res = local_udp.recv_from(&mut recv_buf) => {
-                let Ok((n, src)) = res else {
-                    break;
-                };
-                if !src.ip().is_loopback() {
-                    continue;
-                }
-                client_udp_addr = Some(src);
-                let Some(decoded) = decode_socks5_udp(&recv_buf[..n]) else {
-                    continue;
-                };
-                let (dst_ip, dst_port, payload) = match decoded {
-                    DecodedUdp::Ip(ip, port, data) => {
-                        if ip.is_ipv6() && !has_ipv6 {
-                            continue;
-                        }
-                        (ip, port, data)
+            Some((host, resolved)) = dns_done_rx.recv() => {
+                pending_dns.remove(&host);
+                let queued = pending_packets.remove(&host);
+                if let Some(ip4) = resolved {
+                    let ip = IpAddr::V4(ip4);
+                    if dns_cache.len() >= 128 {
+                        dns_cache.clear();
                     }
-                    DecodedUdp::Domain(host, port, data) => {
-                        let ip = if let Ok(parsed) = host.parse::<IpAddr>() {
-                            parsed
-                        } else if let Some(&cached) = dns_cache.get(host) {
-                            cached
-                        } else {
-                            match resolve_via_tunnel(&dialer, host, dns_server).await {
-                                Ok(resolved) => {
-                                    if dns_cache.len() >= 128 {
-                                        dns_cache.clear();
-                                    }
-                                    let ip = IpAddr::V4(resolved);
-                                    dns_cache.insert(host.to_string(), ip);
-                                    ip
-                                }
-                                Err(_) => continue,
+                    dns_cache.insert(host, ip);
+                    if let Some(mut q) = queued {
+                        let mut sent_any = false;
+                        while let Some((port, data)) = q.pop_front() {
+                            match udp_tunnel.tx.try_send((ip, port, data)) {
+                                Ok(()) => sent_any = true,
+                                Err(mpsc::error::TrySendError::Full(_)) => dropped_tx += 1,
+                                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                             }
-                        };
-                        if ip.is_ipv6() && !has_ipv6 {
-                            continue;
                         }
-                        (ip, port, data)
+                        if sent_any {
+                            udp_tunnel.wake.notify_one();
+                        }
                     }
-                };
-                if udp_tunnel.tx.try_send((dst_ip, dst_port, payload.to_vec())).is_err()
-                    && udp_tunnel.tx.is_closed()
-                {
+                }
+            }
+            res = local_udp.recv_from(&mut recv_buf) => {
+                let Ok((first_n, first_src)) = res else {
                     break;
+                };
+                let mut cur = Some((first_n, first_src));
+                let mut sent_any = false;
+                for _ in 0..UDP_BATCH_SIZE {
+                    let Some((n, src)) = cur.take() else { break; };
+                    if src.ip().is_loopback() {
+                        client_udp_addr = Some(src);
+                        if let Some(decoded) = decode_socks5_udp(&recv_buf[..n]) {
+                            let target = match decoded {
+                                DecodedUdp::Ip(ip, port, data) => {
+                                    if ip.is_ipv6() && !has_ipv6 {
+                                        None
+                                    } else {
+                                        Some((ip, port, data))
+                                    }
+                                }
+                                DecodedUdp::Domain(host, port, data) => {
+                                    if let Ok(parsed) = host.parse::<IpAddr>() {
+                                        if parsed.is_ipv6() && !has_ipv6 {
+                                            None
+                                        } else {
+                                            Some((parsed, port, data))
+                                        }
+                                    } else if let Some(&cached) = dns_cache.get(host) {
+                                        if cached.is_ipv6() && !has_ipv6 {
+                                            None
+                                        } else {
+                                            Some((cached, port, data))
+                                        }
+                                    } else {
+                                        // Resolve asynchronously so we never block active voice/game UDP packets.
+                                        if pending_packets.len() < MAX_PENDING_DNS_HOSTS
+                                            || pending_packets.contains_key(host)
+                                        {
+                                            let q = pending_packets
+                                                .entry(host.to_string())
+                                                .or_insert_with(VecDeque::new);
+                                            if q.len() < MAX_PENDING_DNS_PKTS_PER_HOST {
+                                                q.push_back((port, data.to_vec()));
+                                            }
+                                            if pending_dns.insert(host.to_string()) {
+                                                let d = dialer.clone();
+                                                let h = host.to_string();
+                                                let tx_done = dns_done_tx.clone();
+                                                tokio::spawn(async move {
+                                                    let res = resolve_via_tunnel(&d, &h, dns_server).await.ok();
+                                                    let _ = tx_done.send((h, res)).await;
+                                                });
+                                            }
+                                        }
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some((dst_ip, dst_port, payload)) = target {
+                                match udp_tunnel.tx.try_send((dst_ip, dst_port, payload.to_vec())) {
+                                    Ok(()) => sent_any = true,
+                                    Err(mpsc::error::TrySendError::Full(_)) => dropped_tx += 1,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                                }
+                            }
+                        }
+                    }
+                    match local_udp.try_recv_from(&mut recv_buf) {
+                        Ok(next) => cur = Some(next),
+                        Err(_) => break,
+                    }
+                }
+                if sent_any {
+                    udp_tunnel.wake.notify_one();
+                }
+                if dropped_tx > 0 && last_warn.is_none_or(|t| t.elapsed() >= WARN_INTERVAL) {
+                    eprintln!("[alfredcore/socks5] UDP TX queue full, dropped {dropped_tx} packets");
+                    dropped_tx = 0;
+                    last_warn = Some(Instant::now());
                 }
             }
             maybe_in = udp_tunnel.rx.recv() => {
-                let Some((src_ip, src_port, payload)) = maybe_in else {
+                let Some(first_item) = maybe_in else {
                     break;
                 };
-                if let Some(target_addr) = client_udp_addr {
-                    let wrapped = encode_socks5_udp(src_ip, src_port, &payload);
-                    let _ = local_udp.send_to(&wrapped, target_addr).await;
+                let mut cur = Some(first_item);
+                for _ in 0..UDP_BATCH_SIZE {
+                    let Some((src_ip, src_port, payload)) = cur.take() else { break; };
+                    if let Some(target_addr) = client_udp_addr {
+                        let wrapped = encode_socks5_udp(src_ip, src_port, &payload);
+                        if let Err(err) = local_udp.try_send_to(&wrapped, target_addr) {
+                            if err.kind() == std::io::ErrorKind::WouldBlock {
+                                let _ = local_udp.send_to(&wrapped, target_addr).await;
+                            }
+                        }
+                    }
+                    match udp_tunnel.rx.try_recv() {
+                        Ok(next) => cur = Some(next),
+                        Err(_) => break,
+                    }
                 }
             }
         }
