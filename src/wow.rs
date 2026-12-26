@@ -49,6 +49,7 @@ pub async fn run_inner_wg_over_outer_udp(
     mut outer_udp: TunnelUdpSocket,
     mut tx_from_inner_stack: mpsc::Receiver<Vec<u8>>,
     rx_to_inner_stack: mpsc::Sender<Vec<u8>>,
+    mut outer_ready: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let endpoints = parse_inner_endpoints();
     if endpoints.is_empty() {
@@ -61,6 +62,12 @@ pub async fn run_inner_wg_over_outer_udp(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // Wait for the outer WARP handshake to establish so inner handshakes never waste a 5s timeout.
+        while !*outer_ready.borrow() {
+            if outer_ready.changed().await.is_err() {
+                return Err(anyhow!("outer WARP readiness channel closed"));
+            }
+        }
         let ep = endpoints[attempt % endpoints.len()];
         let ka = random_keepalive_secs(14, 19);
         let mut tunn = build_tunnel(&inner_id, ka, 1001u32.wrapping_add(attempt as u32))?;

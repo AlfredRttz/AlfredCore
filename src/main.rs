@@ -348,8 +348,9 @@ async fn main() -> Result<()> {
         let work_dir = cli.work_dir.clone();
         let protocol = cli.protocol.clone();
 
+        let (outer_ready_tx, outer_ready_rx) = tokio::sync::watch::channel(false);
         let mut outer_wg_task = tokio::spawn(async move {
-            if let Err(err) = wg_udp::run_udp_session(
+            if let Err(err) = wg_udp::run_udp_session_with_ready(
                 id,
                 endpoint_list,
                 obfs,
@@ -357,6 +358,7 @@ async fn main() -> Result<()> {
                 protocol,
                 rx_outer_stack_to_wg,
                 tx_outer_wg_to_stack,
+                Some(outer_ready_tx),
             )
             .await
             {
@@ -399,6 +401,7 @@ async fn main() -> Result<()> {
                 outer_udp,
                 rx_inner_stack_to_wg,
                 tx_inner_wg_to_stack,
+                outer_ready_rx,
             )
             .await
             {

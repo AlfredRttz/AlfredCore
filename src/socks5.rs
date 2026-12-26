@@ -71,7 +71,7 @@ async fn resolve_via_tunnel(
         })
         .await
         .map_err(|_| anyhow!("netstack DNS dialer stopped"))?;
-    match tokio::time::timeout(Duration::from_secs(6), rx).await {
+    match tokio::time::timeout(Duration::from_secs(7), rx).await {
         Ok(Ok(Ok(ip))) => Ok(ip),
         Ok(Ok(Err(e))) => Err(e),
         _ => Err(anyhow!("tunnel DNS timeout for {domain}")),

@@ -262,8 +262,32 @@ pub async fn run_udp_session(
     obfs: ObfsMode,
     work_dir: PathBuf,
     protocol: String,
+    tx_from_stack: mpsc::Receiver<Vec<u8>>,
+    rx_to_stack: mpsc::Sender<Vec<u8>>,
+) -> Result<()> {
+    run_udp_session_with_ready(
+        identity,
+        endpoints,
+        obfs,
+        work_dir,
+        protocol,
+        tx_from_stack,
+        rx_to_stack,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_udp_session_with_ready(
+    identity: Arc<WarpIdentity>,
+    endpoints: Vec<SocketAddr>,
+    obfs: ObfsMode,
+    work_dir: PathBuf,
+    protocol: String,
     mut tx_from_stack: mpsc::Receiver<Vec<u8>>,
     rx_to_stack: mpsc::Sender<Vec<u8>>,
+    ready_tx: Option<tokio::sync::watch::Sender<bool>>,
 ) -> Result<()> {
     if endpoints.is_empty() {
         return Err(anyhow!("no WireGuard UDP endpoints provided"));
@@ -324,15 +348,21 @@ pub async fn run_udp_session(
         st.protocol = Some(protocol.clone());
         st.save(&work_dir);
 
+        if let Some(ref tx) = ready_tx {
+            let _ = tx.send(true);
+        }
         let established_at = Instant::now();
-        match run_established(
+        let outcome = run_established(
             &identity,
             winner,
             &mut tx_from_stack,
             &rx_to_stack,
         )
-        .await
-        {
+        .await;
+        if let Some(ref tx) = ready_tx {
+            let _ = tx.send(false);
+        }
+        match outcome {
             SessionEnd::Stopped => return Ok(()),
             SessionEnd::Reconnect(reason) => {
                 if established_at.elapsed() >= Duration::from_secs(30) {

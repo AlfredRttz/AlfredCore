@@ -23,7 +23,9 @@ const WOW_UDP_BUF_BYTES: usize = 1_048_576; // 1 MB per direction for WARP-in-WA
 const WOW_UDP_BUF_SLOTS: usize = 1024;
 const WOW_UDP_CHAN_CAP: usize = 2048;
 const RECV_CHUNK: usize = 65_536;
-const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TIMEOUT: Duration = Duration::from_secs(6);
+const DNS_RETRY_1_AFTER: Duration = Duration::from_millis(1200);
+const DNS_RETRY_2_AFTER: Duration = Duration::from_millis(1600);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FRAG_ENTRIES: usize = 16;
 const MAX_REASSEMBLED_BYTES: usize = 16_384;
@@ -89,7 +91,11 @@ struct UdpRelayEntry {
 struct DnsEntry {
     handle: SocketHandle,
     tx_id: u16,
+    query: Vec<u8>,
+    dns_server: Ipv4Addr,
+    retries: u8,
     sent_at: StdInstant,
+    last_sent_at: StdInstant,
     reply: Option<oneshot::Sender<Result<Ipv4Addr>>>,
 }
 
@@ -668,6 +674,15 @@ pub fn parse_dns_response_a(buf: &[u8], expected_tx_id: u16) -> Option<Ipv4Addr>
     None
 }
 
+fn fallback_dns_server(primary: Ipv4Addr) -> Ipv4Addr {
+    let cf_alt = Ipv4Addr::new(1, 0, 0, 1);
+    if primary == cf_alt {
+        Ipv4Addr::new(8, 8, 8, 8)
+    } else {
+        cf_alt
+    }
+}
+
 fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>) {
     dns_entries.retain_mut(|d| {
         if d.reply.as_ref().is_some_and(|r| r.is_closed()) {
@@ -691,6 +706,20 @@ fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>) {
                     sockets.remove(d.handle);
                     return false;
                 }
+            }
+        }
+        if d.retries == 0 && d.last_sent_at.elapsed() >= DNS_RETRY_1_AFTER {
+            let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&d.dns_server.octets())), 53);
+            if sock.send_slice(&d.query, dst).is_ok() {
+                d.retries = 1;
+                d.last_sent_at = StdInstant::now();
+            }
+        } else if d.retries == 1 && d.last_sent_at.elapsed() >= DNS_RETRY_2_AFTER {
+            let alt = fallback_dns_server(d.dns_server);
+            let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&alt.octets())), 53);
+            if sock.send_slice(&d.query, dst).is_ok() {
+                d.retries = 2;
+                d.last_sent_at = StdInstant::now();
             }
         }
         true
@@ -1206,10 +1235,15 @@ pub async fn run_stack_loop(
                             continue;
                         }
                         let handle = sockets.add(sock);
+                        let now = StdInstant::now();
                         dns_entries.push(DnsEntry {
                             handle,
                             tx_id,
-                            sent_at: StdInstant::now(),
+                            query,
+                            dns_server,
+                            retries: 0,
+                            sent_at: now,
+                            last_sent_at: now,
                             reply: Some(reply),
                         });
                         let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
@@ -1287,6 +1321,7 @@ pub async fn run_stack_loop(
                 }
             }
             _ = tick.tick(), if !bridges.is_empty() || !dns_entries.is_empty() || !udp_relays.is_empty() => {
+                pump_dns(&mut sockets, &mut dns_entries);
                 pump_udp_relays(
                     &mut sockets,
                     &mut udp_relays,
@@ -1457,5 +1492,39 @@ mod tests {
         assert!(relays[0].last_warn.is_some());
         let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);
         assert_eq!(dev.tx_queue.len(), 1);
+    }
+
+    #[test]
+    fn dns_retry_and_fallback_server_transmit() {
+        let mut dev = TunnelDevice::new(1280);
+        let (mut iface, _) = create_interface(&mut dev, "172.16.0.2/32", None).unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        let query = build_dns_query_a(0x5678, "api.ip2location.io").unwrap();
+        let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 2048]);
+        let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 512]);
+        let mut sock = UdpSocket::new(rx_buf, tx_buf);
+        sock.bind(40020).unwrap();
+        let handle = sockets.add(sock);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let old = StdInstant::now() - Duration::from_millis(1700);
+        let mut entries = vec![DnsEntry {
+            handle,
+            tx_id: 0x5678,
+            query,
+            dns_server: Ipv4Addr::new(1, 1, 1, 1),
+            retries: 0,
+            sent_at: old,
+            last_sent_at: old,
+            reply: Some(reply_tx),
+        }];
+        pump_dns(&mut sockets, &mut entries);
+        assert_eq!(entries[0].retries, 1);
+        entries[0].last_sent_at = StdInstant::now() - Duration::from_millis(1700);
+        pump_dns(&mut sockets, &mut entries);
+        assert_eq!(entries[0].retries, 2);
+        let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);
+        assert_eq!(dev.tx_queue.len(), 2);
+        assert_eq!(&dev.tx_queue[0][16..20], &[1, 1, 1, 1]);
+        assert_eq!(&dev.tx_queue[1][16..20], &[1, 0, 0, 1]);
     }
 }
