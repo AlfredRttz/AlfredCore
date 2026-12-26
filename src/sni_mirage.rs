@@ -174,6 +174,8 @@ pub async fn send_client_hello(
                         )
                     };
                     if mapped != ((-1isize) as *mut c_void) {
+                        // Store address as usize so the async future remains Send across `.await`.
+                        let mapped_addr = mapped as usize;
                         let lowered = set_ip_ttl(sock_fd, ttl);
                         let mut offset: c_long = 0;
                         let sent = if lowered {
@@ -188,10 +190,10 @@ pub async fn send_client_hello(
                             unsafe {
                                 std::ptr::copy_nonoverlapping(
                                     real_hello.as_ptr(),
-                                    mapped as *mut u8,
+                                    mapped_addr as *mut u8,
                                     len,
                                 );
-                                munmap(mapped, len);
+                                munmap(mapped_addr as *mut c_void, len);
                             }
                             let _ = std::fs::remove_file(&tmp_path);
                             return Ok(());
@@ -200,7 +202,7 @@ pub async fn send_client_hello(
                             set_ip_ttl(sock_fd, 64);
                         }
                         unsafe {
-                            munmap(mapped, len);
+                            munmap(mapped_addr as *mut c_void, len);
                         }
                     }
                 }
