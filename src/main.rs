@@ -33,6 +33,65 @@ fn parse_dns_ipv4(dns: Option<&str>) -> Ipv4Addr {
         .unwrap_or_else(|| Ipv4Addr::new(1, 1, 1, 1))
 }
 
+fn spawn_psiphon_supervisor(
+    work_dir: std::path::PathBuf,
+    socks_port: u16,
+    upstream_socks: Option<String>,
+    region: Option<String>,
+    entries_path: Option<std::path::PathBuf>,
+    dns: Option<String>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff_secs: u64 = 1;
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            let started = std::time::Instant::now();
+            match psiphon::spawn_psiphon(
+                &work_dir,
+                socks_port,
+                upstream_socks.as_deref(),
+                region.as_deref(),
+                entries_path.as_deref(),
+                dns.as_deref(),
+            ) {
+                Ok(mut child) => {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            let _ = child.kill().await;
+                            break;
+                        }
+                        status = child.wait() => {
+                            if started.elapsed() >= Duration::from_secs(30) {
+                                backoff_secs = 1;
+                            }
+                            eprintln!(
+                                "[alfredcore/psiphon] exited ({status:?}); auto-restarting in {backoff_secs}s to stay alive"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[alfredcore/psiphon] spawn error: {err:#}; retrying in {backoff_secs}s"
+                    );
+                }
+            }
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            }
+            backoff_secs = match backoff_secs {
+                1 => 2,
+                2 => 5,
+                _ => 10,
+            };
+        }
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -215,33 +274,30 @@ async fn main() -> Result<()> {
         }
     }
 
-    // 4. Psiphon-only mode
+    // 4. Psiphon-only mode (with forever-alive auto-respawn supervisor)
     if cli.psiphon_only {
         let addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
-        let mut child = psiphon::spawn_psiphon(
-            &cli.work_dir,
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let sup = spawn_psiphon_supervisor(
+            cli.work_dir.clone(),
             addr.port(),
             None,
-            cli.psiphon_region.as_deref(),
-            cli.psiphon_server_entries.as_deref(),
-            cli.dns.as_deref(),
-        )?;
-        tokio::select! {
-            _ = shutdown_signal() => {
-                eprintln!("[alfredcore] shutting down Psiphon...");
-                let _ = child.kill().await;
-            }
-            status = child.wait() => {
-                eprintln!("[alfredcore] Psiphon exited: {status:?}");
-            }
-        }
+            cli.psiphon_region.clone(),
+            cli.psiphon_server_entries.clone(),
+            cli.dns.clone(),
+            stop_rx,
+        );
+        shutdown_signal().await;
+        eprintln!("[alfredcore] shutting down Psiphon...");
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), sup).await;
         return Ok(());
     }
 
     let bind_addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
 
-    // 5. Chain mode (AlfredCore SOCKS5 TCP+UDP on --bind, Psiphon TCP on --psiphon-bind)
-    let mut psiphon_child = if cli.psiphon {
+    // 5. Chain mode (AlfredCore SOCKS5 TCP+UDP on --bind, supervised Psiphon TCP on --psiphon-bind)
+    let (psiphon_stop_tx, psiphon_sup) = if cli.psiphon {
         let pbind = cli.psiphon_bind.as_deref().unwrap_or("127.0.0.1:10808");
         let paddr: SocketAddr = pbind.parse().context("invalid --psiphon-bind address")?;
         if paddr.port() == bind_addr.port() {
@@ -253,16 +309,19 @@ async fn main() -> Result<()> {
             ));
         }
         let upstream_url = format!("socks5://{}", cli.bind);
-        Some(psiphon::spawn_psiphon(
-            &cli.work_dir,
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let sup = spawn_psiphon_supervisor(
+            cli.work_dir.clone(),
             paddr.port(),
-            Some(&upstream_url),
-            cli.psiphon_region.as_deref(),
-            cli.psiphon_server_entries.as_deref(),
-            cli.dns.as_deref(),
-        )?)
+            Some(upstream_url),
+            cli.psiphon_region.clone(),
+            cli.psiphon_server_entries.clone(),
+            cli.dns.clone(),
+            stop_rx,
+        );
+        (Some(stop_tx), Some(sup))
     } else {
-        None
+        (None, None)
     };
 
     // 6. WireGuard (boringtun) UDP + dual-stack smoltcp TCP/UDP/DNS bridge (or WARP-in-WARP when --wow)
@@ -368,12 +427,6 @@ async fn main() -> Result<()> {
         };
         let exit_code: Result<()> = tokio::select! {
             res = socks5::serve(&cli.bind, mode) => res,
-            status = async {
-                match psiphon_child.as_mut() {
-                    Some(child) => child.wait().await,
-                    None => std::future::pending().await,
-                }
-            } => Err(anyhow!("Psiphon exited: {status:?}")),
             _ = &mut outer_wg_task => Err(anyhow!("outer WARP task exited")),
             _ = &mut outer_stack_task => Err(anyhow!("outer netstack task exited")),
             _ = &mut inner_wg_task => Err(anyhow!("inner WARP task exited")),
@@ -389,8 +442,11 @@ async fn main() -> Result<()> {
         outer_stack_task.abort();
         inner_wg_task.abort();
         inner_stack_task.abort();
-        if let Some(ref mut child) = psiphon_child {
-            let _ = child.kill().await;
+        if let Some(tx) = psiphon_stop_tx {
+            let _ = tx.send(true);
+        }
+        if let Some(sup) = psiphon_sup {
+            let _ = tokio::time::timeout(Duration::from_secs(3), sup).await;
         }
         return exit_code;
     }
@@ -427,15 +483,6 @@ async fn main() -> Result<()> {
             }
             res
         }
-        status = async {
-            match psiphon_child.as_mut() {
-                Some(child) => child.wait().await,
-                None => std::future::pending().await,
-            }
-        } => {
-            eprintln!("[alfredcore/psiphon] child exited unexpectedly: {status:?}");
-            Err(anyhow!("Psiphon exited: {status:?}"))
-        }
         _ = &mut wg_task => {
             eprintln!("[alfredcore/wg] WireGuard task exited unexpectedly");
             Err(anyhow!("WireGuard task exited"))
@@ -452,8 +499,11 @@ async fn main() -> Result<()> {
 
     wg_task.abort();
     stack_task.abort();
-    if let Some(ref mut child) = psiphon_child {
-        let _ = child.kill().await;
+    if let Some(tx) = psiphon_stop_tx {
+        let _ = tx.send(true);
+    }
+    if let Some(sup) = psiphon_sup {
+        let _ = tokio::time::timeout(Duration::from_secs(3), sup).await;
     }
     exit_code
 }

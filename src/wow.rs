@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 const MAX_PACKET: usize = 2048;
 const INNER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const INNER_IDLE_RECONNECT: Duration = Duration::from_secs(24);
+const INNER_IDLE_SILENT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Diverse Cloudflare WARP endpoints for the inner hop (different from typical outer PoP entry).
 pub const INNER_ENDPOINTS: &[&str] = &[
@@ -158,6 +159,11 @@ pub async fn run_inner_wg_over_outer_udp(
                         let active_tx = last_tx_data.is_some_and(|t| t.elapsed() < INNER_IDLE_RECONNECT);
                         if active_tx && last_rx.elapsed() >= INNER_IDLE_RECONNECT {
                             eprintln!("[alfredcore/wow] inner tunnel stalled on {ep}; rotating");
+                            rotate = true;
+                            continue;
+                        }
+                        if last_rx.elapsed() >= INNER_IDLE_SILENT_TIMEOUT {
+                            eprintln!("[alfredcore/wow] inner idle liveness timeout (90s no RX) on {ep}; rotating");
                             rotate = true;
                             continue;
                         }

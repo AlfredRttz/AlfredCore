@@ -536,6 +536,37 @@ fn pump_bridges(sockets: &mut SocketSet<'_>, bridges: &mut Vec<BridgeEntry>) {
     });
 }
 
+fn pick_ephemeral(
+    next_ephemeral: &mut u16,
+    sockets: &SocketSet<'_>,
+    bridges: &[BridgeEntry],
+    udp_relays: &[UdpRelayEntry],
+    dns_entries: &[DnsEntry],
+) -> u16 {
+    for _ in 0..2000 {
+        let port = *next_ephemeral;
+        *next_ephemeral = if *next_ephemeral >= 60000 { 40000 } else { *next_ephemeral + 1 };
+        let used_tcp = bridges
+            .iter()
+            .any(|b| sockets.get::<TcpSocket>(b.handle).local_endpoint().is_some_and(|ep| ep.port == port));
+        if used_tcp {
+            continue;
+        }
+        let used_udp = udp_relays
+            .iter()
+            .any(|u| sockets.get::<UdpSocket>(u.handle).endpoint().port == port)
+            || dns_entries
+                .iter()
+                .any(|d| sockets.get::<UdpSocket>(d.handle).endpoint().port == port);
+        if !used_udp {
+            return port;
+        }
+    }
+    let port = *next_ephemeral;
+    *next_ephemeral = if *next_ephemeral >= 60000 { 40000 } else { *next_ephemeral + 1 };
+    port
+}
+
 /// Run the background dual-stack `smoltcp` poll loop bridging `SOCKS5` TCP, UDP, and DNS to `boringtun`.
 pub async fn run_stack_loop(
     ipv4: String,
@@ -576,8 +607,7 @@ pub async fn run_stack_loop(
                         let mut sock = TcpSocket::new(rx_buf, tx_buf);
                         sock.set_timeout(Some(SmolDuration::from_secs(60)));
                         sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
-                        let local_port = next_ephemeral;
-                        next_ephemeral = if next_ephemeral >= 60000 { 40000 } else { next_ephemeral + 1 };
+                        let local_port = pick_ephemeral(&mut next_ephemeral, &sockets, &bridges, &udp_relays, &dns_entries);
                         let remote = (to_smol_ip(target), port);
                         match sock.connect(iface.context(), remote, local_port) {
                             Ok(()) => {
@@ -605,8 +635,7 @@ pub async fn run_stack_loop(
                         let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; UDP_BUF_SLOTS], vec![0u8; UDP_BUF_BYTES]);
                         let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; UDP_BUF_SLOTS], vec![0u8; UDP_BUF_BYTES]);
                         let mut sock = UdpSocket::new(rx_buf, tx_buf);
-                        let local_port = next_ephemeral;
-                        next_ephemeral = if next_ephemeral >= 60000 { 40000 } else { next_ephemeral + 1 };
+                        let local_port = pick_ephemeral(&mut next_ephemeral, &sockets, &bridges, &udp_relays, &dns_entries);
                         if let Err(err) = sock.bind(local_port) {
                             let _ = reply.send(Err(anyhow!("smoltcp UDP relay bind failed: {err:?}")));
                             continue;
@@ -640,8 +669,7 @@ pub async fn run_stack_loop(
                         let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 2048]);
                         let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 512]);
                         let mut sock = UdpSocket::new(rx_buf, tx_buf);
-                        let local_port = next_ephemeral;
-                        next_ephemeral = if next_ephemeral >= 60000 { 40000 } else { next_ephemeral + 1 };
+                        let local_port = pick_ephemeral(&mut next_ephemeral, &sockets, &bridges, &udp_relays, &dns_entries);
                         if sock.bind(local_port).is_err() {
                             let _ = reply.send(Err(anyhow!("smoltcp UDP bind failed")));
                             continue;

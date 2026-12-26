@@ -18,6 +18,7 @@ const MAX_PACKET: usize = 2048;
 const RACE_GROUP_SIZE: usize = 3;
 const RACE_TIMEOUT: Duration = Duration::from_millis(3500);
 const IDLE_RECONNECT_TIMEOUT: Duration = Duration::from_secs(22);
+const IDLE_SILENT_REKEY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Inject Cloudflare WARP's 3-byte `reserved` client_id into WireGuard message header bytes [1..4].
 pub fn apply_reserved(packet: &mut [u8], reserved: [u8; 3]) {
@@ -341,6 +342,11 @@ async fn run_established(
                 let active_tx = last_tx_data.is_some_and(|t| t.elapsed() < IDLE_RECONNECT_TIMEOUT);
                 if active_tx && last_rx.elapsed() >= IDLE_RECONNECT_TIMEOUT {
                     return SessionEnd::Reconnect("tunnel stalled (no RX)");
+                }
+                // Even while idle (screen off for hours / Wi-Fi <-> 4G switch / carrier NAT drop),
+                // proactively re-handshake if nothing has been received for 90s.
+                if last_rx.elapsed() >= IDLE_SILENT_REKEY_TIMEOUT {
+                    return SessionEnd::Reconnect("idle liveness timeout (90s no RX)");
                 }
                 match w.tunn.update_timers(&mut dst) {
                     TunnResult::WriteToNetwork(pkt) => {
