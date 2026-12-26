@@ -43,6 +43,7 @@ impl ObfsMode {
 pub enum DecoyKind {
     Random,
     QuicLike,
+    QuicInitialLike,
     DtlsLike,
     StunLike,
 }
@@ -99,6 +100,21 @@ pub fn build_decoy_burst(kind: DecoyKind, count: usize) -> Vec<Vec<u8>> {
                 })
                 .collect()
         }
+        DecoyKind::QuicInitialLike => (0..count)
+            .map(|_| {
+                // Authentic RFC 9000 QUIC v1 Initial Long-Header decoy (first byte 0xC0..0xCF != WG 1..=4,
+                // version 0x00000001, 8B DCID, 8B SCID, 1200-byte minimum Initial size).
+                let total_len = 1200usize;
+                let mut pkt = vec![0u8; total_len];
+                OsRng.fill_bytes(&mut pkt);
+                pkt[0] = 0xC0 | (pkt[0] & 0x0F); // Long Header + Fixed Bit + Initial type (00)
+                pkt[1..5].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]); // QUIC v1
+                pkt[5] = 8; // DCID len
+                pkt[14] = 8; // SCID len
+                pkt[23] = 0; // Token length = 0
+                pkt
+            })
+            .collect(),
         DecoyKind::DtlsLike => (0..count)
             .map(|_| {
                 let total_len = 40 + ((OsRng.next_u64() % 88) as usize);
@@ -245,11 +261,15 @@ mod tests {
 
     #[test]
     fn decoy_bursts_match_profiles_and_avoid_wg_types() {
-        for kind in [DecoyKind::Random, DecoyKind::QuicLike, DecoyKind::DtlsLike] {
+        for kind in [DecoyKind::Random, DecoyKind::QuicLike, DecoyKind::QuicInitialLike, DecoyKind::DtlsLike] {
             let burst = build_decoy_burst(kind, 4);
             assert_eq!(burst.len(), 4);
             assert!(burst.iter().all(|p| p.len() >= 28 && p[0] > 4));
         }
+        let qi = build_decoy_burst(DecoyKind::QuicInitialLike, 1);
+        assert_eq!(qi[0].len(), 1200);
+        assert_eq!(qi[0][0] & 0xF0, 0xC0);
+        assert_eq!(&qi[0][1..5], &[0x00, 0x00, 0x00, 0x01]);
         let dtls = build_decoy_burst(DecoyKind::DtlsLike, 1);
         assert_eq!(&dtls[0][..3], &[0x17, 0xFE, 0xFD]);
         let stun = build_decoy_burst(DecoyKind::StunLike, 4);

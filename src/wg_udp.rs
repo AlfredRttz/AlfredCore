@@ -125,16 +125,21 @@ fn decoy_for_wave(obfs: ObfsMode, wave: usize) -> (Option<DecoyKind>, &'static s
         return (None, "clean");
     }
     if obfs == ObfsMode::MimicQuic {
-        return (Some(DecoyKind::QuicLike), "quic-decoy");
+        return if wave % 2 == 0 {
+            (Some(DecoyKind::QuicInitialLike), "quic-v1-initial")
+        } else {
+            (Some(DecoyKind::QuicLike), "quic-decoy")
+        };
     }
     if obfs == ObfsMode::Stun {
         return (Some(DecoyKind::StunLike), "stun-decoy");
     }
-    match wave % 5 {
+    match wave % 6 {
         0 => (Some(DecoyKind::Random), "junk"),
         1 => (Some(DecoyKind::StunLike), "stun-decoy"),
-        2 => (None, "clean"),
-        3 => (Some(DecoyKind::QuicLike), "quic-decoy"),
+        2 => (Some(DecoyKind::QuicInitialLike), "quic-v1-initial"),
+        3 => (None, "clean"),
+        4 => (Some(DecoyKind::QuicLike), "quic-decoy"),
         _ => (Some(DecoyKind::DtlsLike), "dtls-decoy"),
     }
 }
@@ -355,6 +360,7 @@ pub async fn run_udp_session_with_ready(
         let outcome = run_established(
             &identity,
             winner,
+            decoy,
             &mut tx_from_stack,
             &rx_to_stack,
         )
@@ -384,6 +390,7 @@ enum SessionEnd {
 async fn run_established(
     identity: &WarpIdentity,
     mut w: HandshakeWinner,
+    rekey_decoy: Option<DecoyKind>,
     tx_from_stack: &mut mpsc::Receiver<Vec<u8>>,
     rx_to_stack: &mpsc::Sender<Vec<u8>>,
 ) -> SessionEnd {
@@ -446,6 +453,12 @@ async fn run_established(
                     let need_probe = (active_tx && last_rx.elapsed() >= ACTIVE_TX_PROBE_AFTER)
                         || last_rx.elapsed() >= IDLE_PROBE_AFTER;
                     if need_probe {
+                        // Mask periodic 148-byte WireGuard rekey probes with 1 stealth decoy packet.
+                        if let Some(kind) = rekey_decoy {
+                            if let Some(cover) = build_decoy_burst(kind, 1).into_iter().next() {
+                                let _ = w.socket.send(&cover).await;
+                            }
+                        }
                         // WireGuard persistent keepalive is one-way; send a real 2-way handshake
                         // initiation on the same socket before giving up on a healthy endpoint.
                         if let TunnResult::WriteToNetwork(pkt) = w.tunn.format_handshake_initiation(&mut dst, true) {
@@ -577,9 +590,10 @@ mod tests {
         assert_eq!(decoy_for_wave(ObfsMode::Stun, 0).0, Some(DecoyKind::StunLike));
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 0).0, Some(DecoyKind::Random));
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 1).0, Some(DecoyKind::StunLike));
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 2).0, None);
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 3).0, Some(DecoyKind::QuicLike));
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 4).0, Some(DecoyKind::DtlsLike));
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 2).0, Some(DecoyKind::QuicInitialLike));
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 3).0, None);
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 4).0, Some(DecoyKind::QuicLike));
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 5).0, Some(DecoyKind::DtlsLike));
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
