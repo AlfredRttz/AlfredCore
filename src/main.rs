@@ -62,31 +62,6 @@ async fn main() -> Result<()> {
         return Err(anyhow!("cannot combine --psiphon and --psiphon-only"));
     }
 
-    // 0. Experimental SniMirage TCP/TLS SNI evasion mode (zero-copy sendfile + mmap + low IP_TTL)
-    if cli.protocol.eq_ignore_ascii_case("sni-mirage") {
-        let fake_sni = cli
-            .sni_mirage_host
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "www.google.com".to_string());
-        eprintln!(
-            "[alfredcore/sni-mirage] experimental TCP/TLS mode active (decoy_sni={fake_sni}, ttl={})",
-            cli.sni_mirage_ttl
-        );
-        let mode = UpstreamMode::SniMirage {
-            fake_sni: Arc::new(fake_sni),
-            ttl: cli.sni_mirage_ttl,
-            work_dir: cli.work_dir.clone(),
-        };
-        return tokio::select! {
-            res = socks5::serve(&cli.bind, mode) => res,
-            _ = shutdown_signal() => {
-                eprintln!("[alfredcore] shutting down...");
-                Ok(())
-            }
-        };
-    }
-
     // 1. Custom AlfredProto v1 encrypted anti-DPI TCP tunnel (works when UDP is completely blocked!)
     if cli.protocol.eq_ignore_ascii_case("alfred") {
         let peer = cli

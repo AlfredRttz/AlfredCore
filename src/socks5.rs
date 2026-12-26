@@ -1,10 +1,8 @@
 use crate::alfred_proto;
 use crate::netstack::TunnelRequest;
-use crate::sni_mirage;
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,11 +22,6 @@ pub enum UpstreamMode {
         server_addr: SocketAddr,
         server_pubkey: Arc<String>,
     },
-    SniMirage {
-        fake_sni: Arc<String>,
-        ttl: u8,
-        work_dir: PathBuf,
-    },
     Direct,
 }
 
@@ -41,7 +34,6 @@ pub async fn serve(bind_addr: &str, mode: UpstreamMode) -> Result<()> {
         UpstreamMode::WireGuard { has_ipv6: true, .. } => "WireGuard/smoltcp (dual-stack TCP+UDP)",
         UpstreamMode::WireGuard { has_ipv6: false, .. } => "WireGuard/smoltcp (IPv4 TCP+UDP)",
         UpstreamMode::AlfredProto { .. } => "AlfredProto v1 (encrypted anti-DPI TCP)",
-        UpstreamMode::SniMirage { .. } => "SniMirage (experimental TCP/TLS SNI evasion)",
         UpstreamMode::Direct => "direct (TCP)",
     };
     eprintln!("[alfredcore] SOCKS5 listening on {bind_addr} (mode={label})");
@@ -435,33 +427,6 @@ async fn handle_client(mut client: TcpStream, mode: UpstreamMode) -> Result<()> 
                 let _ = cw.shutdown().await;
             });
             let _ = tokio::join!(c2t, t2c);
-            Ok(())
-        }
-        UpstreamMode::SniMirage {
-            fake_sni,
-            ttl,
-            work_dir,
-        } => {
-            let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target_str)).await {
-                Ok(Ok(s)) => {
-                    let _ = s.set_nodelay(true);
-                    s
-                }
-                _ => {
-                    let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                    return Err(anyhow!("connect failed: {target_str}"));
-                }
-            };
-            client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-            let mut first = vec![0u8; 4096];
-            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), client.read(&mut first)).await {
-                if n > 0 {
-                    sni_mirage::send_client_hello(&mut upstream, &first[..n], &fake_sni, ttl, &work_dir).await?;
-                } else {
-                    return Ok(());
-                }
-            }
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             Ok(())
         }
         UpstreamMode::Direct => {

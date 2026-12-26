@@ -5,7 +5,6 @@ pub mod netstack;
 pub mod obfuscate;
 pub mod psiphon;
 pub mod scanner;
-pub mod sni_mirage;
 pub mod socks5;
 pub mod warp;
 pub mod wg_udp;
