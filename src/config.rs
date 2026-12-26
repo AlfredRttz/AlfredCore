@@ -33,6 +33,10 @@ pub struct Cli {
     #[arg(long)]
     pub psiphon: bool,
 
+    /// Enable WARP-in-WARP (double WireGuard / gool mode): faster than Psiphon, full UDP, often exits outside Iran
+    #[arg(long, alias = "warp-in-warp", alias = "gool")]
+    pub wow: bool,
+
     /// Run Psiphon only (no outer tunnel)
     #[arg(long)]
     pub psiphon_only: bool,

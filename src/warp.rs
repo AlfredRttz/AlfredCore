@@ -30,8 +30,8 @@ impl WarpIdentity {
         priv_ok && peer_ok && ip_ok
     }
 
-    pub fn load(work_dir: &Path) -> Option<Self> {
-        let path = work_dir.join(IDENTITY_FILE);
+    pub fn load_named(work_dir: &Path, filename: &str) -> Option<Self> {
+        let path = work_dir.join(filename);
         let parsed: Self = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())?;
@@ -43,14 +43,22 @@ impl WarpIdentity {
         }
     }
 
-    /// Write `wg.json` atomically so process kills mid-write cannot corrupt the stored identity.
-    pub fn save(&self, work_dir: &Path) -> Result<()> {
+    pub fn load(work_dir: &Path) -> Option<Self> {
+        Self::load_named(work_dir, IDENTITY_FILE)
+    }
+
+    /// Write identity JSON atomically so process kills mid-write cannot corrupt it.
+    pub fn save_named(&self, work_dir: &Path, filename: &str) -> Result<()> {
         std::fs::create_dir_all(work_dir)?;
-        let path = work_dir.join(IDENTITY_FILE);
-        let tmp = work_dir.join(format!("{IDENTITY_FILE}.tmp"));
+        let path = work_dir.join(filename);
+        let tmp = work_dir.join(format!("{filename}.tmp"));
         std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
+    }
+
+    pub fn save(&self, work_dir: &Path) -> Result<()> {
+        self.save_named(work_dir, IDENTITY_FILE)
     }
 
     /// Decode Cloudflare's base64 `client_id` into the 3-byte WireGuard reserved header.
@@ -62,9 +70,14 @@ impl WarpIdentity {
     }
 }
 
-/// Load existing WARP identity from `work_dir/wg.json`, or register a fresh X25519 identity with Cloudflare WARP.
+/// Load existing WARP identity from `work_dir/wg.json`, or register a fresh X25519 identity.
 pub async fn ensure_identity(work_dir: &Path) -> Result<WarpIdentity> {
-    if let Some(existing) = WarpIdentity::load(work_dir) {
+    ensure_identity_at(work_dir, IDENTITY_FILE).await
+}
+
+/// Load or register a WARP identity at a specific filename (used for WARP-in-WARP `wg_inner.json`).
+pub async fn ensure_identity_at(work_dir: &Path, filename: &str) -> Result<WarpIdentity> {
+    if let Some(existing) = WarpIdentity::load_named(work_dir, filename) {
         return Ok(existing);
     }
 
@@ -142,7 +155,7 @@ pub async fn ensure_identity(work_dir: &Path) -> Result<WarpIdentity> {
         endpoint,
         reserved: WarpIdentity::parse_reserved(client_id),
     };
-    identity.save(work_dir)?;
+    identity.save_named(work_dir, filename)?;
     Ok(identity)
 }
 

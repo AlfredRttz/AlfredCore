@@ -6,6 +6,7 @@ use alfredcore::scanner;
 use alfredcore::socks5::{self, UpstreamMode};
 use alfredcore::warp;
 use alfredcore::wg_udp;
+use alfredcore::wow;
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -60,6 +61,9 @@ async fn main() -> Result<()> {
 
     if cli.psiphon && cli.psiphon_only {
         return Err(anyhow!("cannot combine --psiphon and --psiphon-only"));
+    }
+    if cli.wow && cli.psiphon_only {
+        return Err(anyhow!("cannot combine --wow and --psiphon-only"));
     }
 
     // 1. Custom AlfredProto v1 encrypted anti-DPI TCP tunnel (works when UDP is completely blocked!)
@@ -261,8 +265,136 @@ async fn main() -> Result<()> {
         None
     };
 
-    // 6. WireGuard (boringtun) UDP + dual-stack smoltcp TCP/UDP/DNS bridge
+    // 6. WireGuard (boringtun) UDP + dual-stack smoltcp TCP/UDP/DNS bridge (or WARP-in-WARP when --wow)
     let id = warp_identity.ok_or_else(|| anyhow!("missing WARP identity"))?;
+
+    if cli.wow {
+        let inner_id = Arc::new(
+            warp::ensure_identity_at(&cli.work_dir, "wg_inner.json")
+                .await
+                .context("failed to initialize inner WARP identity for --wow")?,
+        );
+        eprintln!(
+            "[alfredcore/wow] double-WARP active: outer={} -> inner={} (outer_mtu=1320, inner_mtu=1220)",
+            id.ipv4, inner_id.ipv4
+        );
+
+        let outer_mtu = 1320usize;
+        let inner_mtu = 1220usize;
+
+        let (tx_outer_stack_to_wg, rx_outer_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+        let (tx_outer_wg_to_stack, rx_outer_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+        let (outer_req_tx, outer_req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(64);
+        let outer_ipv4 = id.ipv4.clone();
+        let work_dir = cli.work_dir.clone();
+        let protocol = cli.protocol.clone();
+
+        let mut outer_wg_task = tokio::spawn(async move {
+            if let Err(err) = wg_udp::run_udp_session(
+                id,
+                endpoint_list,
+                obfs,
+                work_dir,
+                protocol,
+                rx_outer_stack_to_wg,
+                tx_outer_wg_to_stack,
+            )
+            .await
+            {
+                eprintln!("[alfredcore/wow-outer-wg] stopped: {err:#}");
+            }
+        });
+        let mut outer_stack_task = tokio::spawn(async move {
+            if let Err(err) = netstack::run_stack_loop(
+                outer_ipv4,
+                None,
+                outer_mtu,
+                rx_outer_wg_to_stack,
+                tx_outer_stack_to_wg,
+                outer_req_rx,
+            )
+            .await
+            {
+                eprintln!("[alfredcore/wow-outer-stack] stopped: {err:#}");
+            }
+        });
+
+        let (udp_reply_tx, udp_reply_rx) = tokio::sync::oneshot::channel();
+        outer_req_tx
+            .send(netstack::TunnelRequest::OpenUdp { reply: udp_reply_tx })
+            .await
+            .map_err(|_| anyhow!("outer netstack failed to accept OpenUdp"))?;
+        let outer_udp = tokio::time::timeout(Duration::from_secs(5), udp_reply_rx)
+            .await
+            .map_err(|_| anyhow!("timeout opening outer UDP relay"))??
+            .map_err(|e| anyhow!("outer UDP relay error: {e:#}"))?;
+
+        let (tx_inner_stack_to_wg, rx_inner_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+        let (tx_inner_wg_to_stack, rx_inner_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
+        let (inner_req_tx, inner_req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(256);
+        let inner_ipv4 = inner_id.ipv4.clone();
+
+        let mut inner_wg_task = tokio::spawn(async move {
+            if let Err(err) = wow::run_inner_wg_over_outer_udp(
+                inner_id,
+                outer_udp,
+                rx_inner_stack_to_wg,
+                tx_inner_wg_to_stack,
+            )
+            .await
+            {
+                eprintln!("[alfredcore/wow-inner-wg] stopped: {err:#}");
+            }
+        });
+        let mut inner_stack_task = tokio::spawn(async move {
+            if let Err(err) = netstack::run_stack_loop(
+                inner_ipv4,
+                None,
+                inner_mtu,
+                rx_inner_wg_to_stack,
+                tx_inner_stack_to_wg,
+                inner_req_rx,
+            )
+            .await
+            {
+                eprintln!("[alfredcore/wow-inner-stack] stopped: {err:#}");
+            }
+        });
+
+        let mode = UpstreamMode::WireGuard {
+            dialer: inner_req_tx,
+            dns_server: dns_v4,
+            has_ipv6: false,
+        };
+        let exit_code: Result<()> = tokio::select! {
+            res = socks5::serve(&cli.bind, mode) => res,
+            status = async {
+                match psiphon_child.as_mut() {
+                    Some(child) => child.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => Err(anyhow!("Psiphon exited: {status:?}")),
+            _ = &mut outer_wg_task => Err(anyhow!("outer WARP task exited")),
+            _ = &mut outer_stack_task => Err(anyhow!("outer netstack task exited")),
+            _ = &mut inner_wg_task => Err(anyhow!("inner WARP task exited")),
+            _ = &mut inner_stack_task => Err(anyhow!("inner netstack task exited")),
+            _ = shutdown_signal() => {
+                eprintln!("[alfredcore] shutting down...");
+                Ok(())
+            }
+        };
+        drop(outer_req_tx);
+
+        outer_wg_task.abort();
+        outer_stack_task.abort();
+        inner_wg_task.abort();
+        inner_stack_task.abort();
+        if let Some(ref mut child) = psiphon_child {
+            let _ = child.kill().await;
+        }
+        return exit_code;
+    }
+
     let (tx_stack_to_wg, rx_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
     let (tx_wg_to_stack, rx_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(2048);
     let (req_tx, req_rx) = tokio::sync::mpsc::channel::<netstack::TunnelRequest>(256);
