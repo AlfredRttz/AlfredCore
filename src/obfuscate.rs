@@ -8,6 +8,7 @@ pub enum ObfsMode {
     Junk,
     Pad,
     MimicQuic,
+    Stun,
     Full,
 }
 
@@ -18,13 +19,14 @@ impl ObfsMode {
             "junk" => Self::Junk,
             "pad" | "padding" => Self::Pad,
             "quic" | "mimic-quic" | "mimic_quic" => Self::MimicQuic,
+            "stun" | "webrtc" | "stun-webrtc" => Self::Stun,
             "full" | "max" | "stealth" => Self::Full,
             _ => Self::Auto,
         }
     }
 
     pub fn uses_junk(self) -> bool {
-        matches!(self, Self::Auto | Self::Junk | Self::Full)
+        matches!(self, Self::Auto | Self::Junk | Self::Stun | Self::Full)
     }
 
     pub fn uses_padding(self) -> bool {
@@ -42,6 +44,7 @@ pub enum DecoyKind {
     Random,
     QuicLike,
     DtlsLike,
+    StunLike,
 }
 
 /// Generate a random duration in `[min_ms, max_ms]` milliseconds to break fixed packet timing signatures.
@@ -106,6 +109,44 @@ pub fn build_decoy_burst(kind: DecoyKind, count: usize) -> Vec<Vec<u8>> {
                 buf[1] = 0xFE;
                 buf[2] = 0xFD;
                 buf
+            })
+            .collect(),
+        DecoyKind::StunLike => (0..count)
+            .map(|_| {
+                // Valid RFC 5389 STUN Binding Request (looks like WebRTC / Telegram / Google ICE probe).
+                // First byte is 0x00, so it never collides with WireGuard message types 1..=4.
+                let mut attrs = Vec::with_capacity(32);
+                // PRIORITY attribute (0x0024, len 4)
+                attrs.extend_from_slice(&[0x00, 0x24, 0x00, 0x04]);
+                let mut prio = [0u8; 4];
+                OsRng.fill_bytes(&mut prio);
+                attrs.extend_from_slice(&prio);
+                // ICE-CONTROLLING attribute (0x802A, len 8)
+                attrs.extend_from_slice(&[0x80, 0x2A, 0x00, 0x08]);
+                let mut tie = [0u8; 8];
+                OsRng.fill_bytes(&mut tie);
+                attrs.extend_from_slice(&tie);
+                // Optional USERNAME-style random attribute aligned to 4 bytes for length jitter.
+                let extra_words = 1 + ((OsRng.next_u64() % 5) as usize);
+                let extra_len = extra_words * 4;
+                attrs.extend_from_slice(&[0x00, 0x06]);
+                attrs.extend_from_slice(&(extra_len as u16).to_be_bytes());
+                let mut user = vec![0u8; extra_len];
+                OsRng.fill_bytes(&mut user);
+                for b in &mut user {
+                    *b = b'a' + (*b % 26);
+                }
+                attrs.extend_from_slice(&user);
+
+                let mut pkt = Vec::with_capacity(20 + attrs.len());
+                pkt.extend_from_slice(&[0x00, 0x01]); // Binding Request
+                pkt.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+                pkt.extend_from_slice(&[0x21, 0x12, 0xA4, 0x42]); // RFC 5389 magic cookie
+                let mut txn_id = [0u8; 12];
+                OsRng.fill_bytes(&mut txn_id);
+                pkt.extend_from_slice(&txn_id);
+                pkt.extend_from_slice(&attrs);
+                pkt
             })
             .collect(),
     }
@@ -211,6 +252,15 @@ mod tests {
         }
         let dtls = build_decoy_burst(DecoyKind::DtlsLike, 1);
         assert_eq!(&dtls[0][..3], &[0x17, 0xFE, 0xFD]);
+        let stun = build_decoy_burst(DecoyKind::StunLike, 4);
+        assert_eq!(stun.len(), 4);
+        for p in stun {
+            assert!(p.len() >= 40 && p.len() % 4 == 0);
+            assert_eq!(&p[0..2], &[0x00, 0x01]);
+            assert_eq!(&p[4..8], &[0x21, 0x12, 0xA4, 0x42]);
+            let body_len = u16::from_be_bytes([p[2], p[3]]) as usize;
+            assert_eq!(20 + body_len, p.len());
+        }
     }
 
     #[test]

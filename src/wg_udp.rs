@@ -77,10 +77,14 @@ fn decoy_for_wave(obfs: ObfsMode, wave: usize) -> (Option<DecoyKind>, &'static s
     if obfs == ObfsMode::MimicQuic {
         return (Some(DecoyKind::QuicLike), "quic-decoy");
     }
-    match wave % 4 {
+    if obfs == ObfsMode::Stun {
+        return (Some(DecoyKind::StunLike), "stun-decoy");
+    }
+    match wave % 5 {
         0 => (Some(DecoyKind::Random), "junk"),
-        1 => (None, "clean"),
-        2 => (Some(DecoyKind::QuicLike), "quic-decoy"),
+        1 => (Some(DecoyKind::StunLike), "stun-decoy"),
+        2 => (None, "clean"),
+        3 => (Some(DecoyKind::QuicLike), "quic-decoy"),
         _ => (Some(DecoyKind::DtlsLike), "dtls-decoy"),
     }
 }
@@ -437,9 +441,11 @@ mod tests {
     #[test]
     fn decoy_rotation_cycles_clean_and_stealth_modes() {
         assert_eq!(decoy_for_wave(ObfsMode::Off, 0).0, None);
+        assert_eq!(decoy_for_wave(ObfsMode::Stun, 0).0, Some(DecoyKind::StunLike));
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 0).0, Some(DecoyKind::Random));
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 1).0, None);
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 2).0, Some(DecoyKind::QuicLike));
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 3).0, Some(DecoyKind::DtlsLike));
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 1).0, Some(DecoyKind::StunLike));
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 2).0, None);
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 3).0, Some(DecoyKind::QuicLike));
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 4).0, Some(DecoyKind::DtlsLike));
     }
 }
