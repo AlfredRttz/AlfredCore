@@ -10,8 +10,71 @@ use alfredcore::wow;
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+const SELF_PID_FILE: &str = "alfredcore.pid";
+
+struct PidFileGuard(std::path::PathBuf);
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.0) {
+            if raw.trim().parse::<u32>().ok() == Some(std::process::id()) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+}
+
+fn write_self_pid(work_dir: &Path) -> PidFileGuard {
+    let path = work_dir.join(SELF_PID_FILE);
+    let tmp = work_dir.join("alfredcore.pid.tmp");
+    if std::fs::write(&tmp, std::process::id().to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    PidFileGuard(path)
+}
+
+/// Optional parent-process watchdog activated ONLY when launched by Android/Throne
+/// (`ALFRED_PARENT_PID` or `PATTNG_AETHER_OWNER`). Ensures `alfredcore` + `psiphon` exit
+/// cleanly whenever the Android `:bg` service process dies or is swiped away.
+async fn parent_gone_signal() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn getppid() -> i32;
+        }
+        let has_owner_env = std::env::var("ALFRED_PARENT_PID")
+            .or_else(|_| std::env::var("PATTNG_AETHER_OWNER"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .is_some();
+        if !has_owner_env {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let initial_ppid = unsafe { getppid() };
+        if initial_ppid <= 1 {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            if unsafe { getppid() } != initial_ppid {
+                eprintln!("[alfredcore] parent process exited; shutting down cleanly");
+                return;
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        std::future::pending::<()>().await;
+    }
+}
 
 async fn shutdown_signal() {
     #[cfg(unix)]
@@ -21,11 +84,15 @@ async fn shutdown_signal() {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term.recv() => {}
+                _ = parent_gone_signal() => {}
             }
             return;
         }
     }
-    let _ = tokio::signal::ctrl_c().await;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = parent_gone_signal() => {}
+    }
 }
 
 fn parse_dns_ipv4(dns: Option<&str>) -> Ipv4Addr {
@@ -120,6 +187,7 @@ fn upstream_socks_url(bind_addr: SocketAddr, raw_bind: &str) -> String {
     format!("socks5://{host}")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_psiphon_supervisor(
     work_dir: std::path::PathBuf,
     socks_port: u16,
@@ -129,6 +197,7 @@ fn spawn_psiphon_supervisor(
     dns: Option<String>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     upstream_ready: Option<tokio::sync::oneshot::Receiver<()>>,
+    mut wg_ready_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Some(rx) = upstream_ready {
@@ -137,40 +206,149 @@ fn spawn_psiphon_supervisor(
                 _ = tokio::time::timeout(Duration::from_secs(5), rx) => {}
             }
         }
-        let mut backoff_ms: u64 = 500;
+        // In WireGuard+Psiphon chain mode, wait briefly (up to 3s) for the outer WireGuard
+        // handshake to win so Psiphon's VERY FIRST dial batch succeeds immediately instead of
+        // hitting a blackhole and sleeping 5-10s before retrying.
+        if let Some(ref mut wg_rx) = wg_ready_rx {
+            if !*wg_rx.borrow() {
+                eprintln!("[alfredcore/psiphon] waiting for WireGuard handshake (max 3s)...");
+                let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                    while !*wg_rx.borrow() {
+                        if wg_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+
+        let mut backoff_ms: u64 = 400;
+        let mut stuck_attempts: u32 = 0;
+        let mut force_disable_replay = false;
         loop {
             if *stop_rx.borrow() {
                 break;
             }
             let started = std::time::Instant::now();
-            match psiphon::spawn_psiphon(
+            match psiphon::spawn_psiphon_tuned(
                 &work_dir,
                 socks_port,
                 upstream_socks.as_deref(),
                 region.as_deref(),
                 entries_path.as_deref(),
                 dns.as_deref(),
+                force_disable_replay,
+                true,
             ) {
                 Ok(mut child) => {
                     let child_pid = child.id();
-                    tokio::select! {
-                        _ = stop_rx.changed() => {
-                            psiphon::graceful_stop_child(&mut child, &work_dir).await;
-                            break;
-                        }
-                        status = child.wait() => {
-                            psiphon::clear_psiphon_pid(&work_dir, child_pid);
-                            if started.elapsed() >= Duration::from_secs(30) {
-                                backoff_ms = 500;
+                    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::channel::<u64>(64);
+                    if let Some(stdout) = child.stdout.take() {
+                        let tx = notice_tx.clone();
+                        tokio::spawn(async move {
+                            let mut lines = BufReader::new(stdout).lines();
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                eprintln!("{line}");
+                                if let Some(cnt) = psiphon::parse_tunnel_count_notice(&line) {
+                                    let _ = tx.try_send(cnt);
+                                }
                             }
-                            eprintln!(
-                                "[alfredcore/psiphon] exited ({status:?}); auto-restarting in {}ms to stay alive",
-                                backoff_ms
-                            );
+                        });
+                    }
+                    if let Some(stderr) = child.stderr.take() {
+                        let tx = notice_tx.clone();
+                        tokio::spawn(async move {
+                            let mut lines = BufReader::new(stderr).lines();
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                eprintln!("{line}");
+                                if let Some(cnt) = psiphon::parse_tunnel_count_notice(&line) {
+                                    let _ = tx.try_send(cnt);
+                                }
+                            }
+                        });
+                    }
+                    drop(notice_tx);
+
+                    let mut tunnel_up = false;
+                    let mut zero_since = Some(std::time::Instant::now());
+                    let mut watchdog = tokio::time::interval(Duration::from_secs(1));
+                    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut restart_reason: Option<&'static str> = None;
+
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                psiphon::graceful_stop_child(&mut child, &work_dir).await;
+                                return;
+                            }
+                            Some(cnt) = notice_rx.recv() => {
+                                if cnt > 0 {
+                                    if !tunnel_up {
+                                        eprintln!("[alfredcore/psiphon] tunnel ESTABLISHED (count={cnt})");
+                                    }
+                                    tunnel_up = true;
+                                    zero_since = None;
+                                    stuck_attempts = 0;
+                                    force_disable_replay = false;
+                                    backoff_ms = 400;
+                                } else {
+                                    if tunnel_up {
+                                        eprintln!("[alfredcore/psiphon] tunnel dropped (count=0); monitoring recovery");
+                                    }
+                                    tunnel_up = false;
+                                    if zero_since.is_none() {
+                                        zero_since = Some(std::time::Instant::now());
+                                    }
+                                }
+                            }
+                            status = child.wait() => {
+                                psiphon::clear_psiphon_pid(&work_dir, child_pid);
+                                if started.elapsed() >= Duration::from_secs(30) && tunnel_up {
+                                    backoff_ms = 400;
+                                } else {
+                                    stuck_attempts = stuck_attempts.saturating_add(1);
+                                    force_disable_replay = true;
+                                }
+                                eprintln!(
+                                    "[alfredcore/psiphon] exited ({status:?}); auto-restarting in {}ms",
+                                    backoff_ms
+                                );
+                                break;
+                            }
+                            _ = watchdog.tick() => {
+                                let wg_ok = wg_ready_rx.as_ref().map(|r| *r.borrow()).unwrap_or(true);
+                                if !tunnel_up && wg_ok {
+                                    let limit = if started.elapsed() < Duration::from_secs(30) {
+                                        Duration::from_secs(18)
+                                    } else {
+                                        Duration::from_secs(20)
+                                    };
+                                    if zero_since.is_some_and(|t| t.elapsed() >= limit) {
+                                        restart_reason = Some("tunnel stuck at count=0");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(reason) = restart_reason {
+                        stuck_attempts = stuck_attempts.saturating_add(1);
+                        force_disable_replay = true;
+                        eprintln!(
+                            "[alfredcore/psiphon] watchdog restart ({reason}, attempt={stuck_attempts}); switching to fresh dial"
+                        );
+                        psiphon::graceful_stop_child(&mut child, &work_dir).await;
+                        if stuck_attempts >= 2 {
+                            psiphon::reset_psiphon_datastore(&work_dir);
+                            stuck_attempts = 0;
                         }
                     }
                 }
                 Err(err) => {
+                    stuck_attempts = stuck_attempts.saturating_add(1);
+                    force_disable_replay = true;
                     eprintln!(
                         "[alfredcore/psiphon] spawn error: {err:#}; retrying in {}ms",
                         backoff_ms
@@ -182,9 +360,9 @@ fn spawn_psiphon_supervisor(
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
             }
             backoff_ms = match backoff_ms {
-                0..=500 => 1000,
-                501..=1000 => 2000,
-                _ => 5000,
+                0..=400 => 800,
+                401..=800 => 1500,
+                _ => 3000,
             };
         }
     })
@@ -194,6 +372,14 @@ fn spawn_psiphon_supervisor(
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     std::fs::create_dir_all(&cli.work_dir).ok();
+    // Reap any orphaned alfredcore/psiphon left behind by an abrupt previous kill (non-scan modes).
+    let _pid_guard = if !cli.scan_only && !cli.show_keys && !cli.export_wg && !cli.export_singbox {
+        psiphon::cleanup_stale_pid_file(&cli.work_dir, SELF_PID_FILE, "alfredcore");
+        psiphon::cleanup_stale_psiphon(&cli.work_dir);
+        Some(write_self_pid(&cli.work_dir))
+    } else {
+        None
+    };
     let mut state = CoreState::load(&cli.work_dir);
 
     let obfs = ObfsMode::parse(&cli.obfs);
@@ -258,6 +444,7 @@ async fn main() -> Result<()> {
                 cli.dns.clone(),
                 stop_rx,
                 Some(bound_rx),
+                None,
             );
             (Some(stop_tx), Some(sup))
         } else {
@@ -407,6 +594,7 @@ async fn main() -> Result<()> {
             cli.dns.clone(),
             stop_rx,
             None,
+            None,
         );
         shutdown_signal().await;
         eprintln!("[alfredcore] shutting down Psiphon...");
@@ -418,6 +606,7 @@ async fn main() -> Result<()> {
     let bind_addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
 
     // 5. Chain mode (AlfredCore SOCKS5 TCP+UDP on --bind, supervised Psiphon TCP on --psiphon-bind)
+    let (wg_ready_tx, wg_ready_rx) = tokio::sync::watch::channel(false);
     let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
     let (psiphon_stop_tx, psiphon_sup) = if cli.psiphon {
         let pbind = cli.psiphon_bind.as_deref().unwrap_or("127.0.0.1:10808");
@@ -441,6 +630,7 @@ async fn main() -> Result<()> {
             cli.dns.clone(),
             stop_rx,
             Some(bound_rx),
+            Some(wg_ready_rx),
         );
         (Some(stop_tx), Some(sup))
     } else {
@@ -587,7 +777,18 @@ async fn main() -> Result<()> {
     let protocol = cli.protocol.clone();
 
     let mut wg_task = tokio::spawn(async move {
-        if let Err(err) = wg_udp::run_udp_session(id, endpoint_list, obfs, work_dir, protocol, rx_stack_to_wg, tx_wg_to_stack).await {
+        if let Err(err) = wg_udp::run_udp_session_with_ready(
+            id,
+            endpoint_list,
+            obfs,
+            work_dir,
+            protocol,
+            rx_stack_to_wg,
+            tx_wg_to_stack,
+            Some(wg_ready_tx),
+        )
+        .await
+        {
             eprintln!("[alfredcore/wg] session stopped: {err:#}");
         }
     });

@@ -34,10 +34,10 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Terminate any orphaned Psiphon child previously recorded in `work_dir/psiphon.pid`
-/// (verifying `/proc/<pid>/cmdline` on Linux/Android so unrelated PIDs are never touched).
-pub fn cleanup_stale_psiphon(work_dir: &Path) {
-    let pid_path = work_dir.join(PSIPHON_PID_FILE);
+/// Terminate any orphaned process previously recorded in `work_dir/<pid_file>`
+/// (verifying `/proc/<pid>/cmdline` on Linux/Android contains `needle` so unrelated PIDs are never touched).
+pub fn cleanup_stale_pid_file(work_dir: &Path, pid_file: &str, needle: &str) {
+    let pid_path = work_dir.join(pid_file);
     let Ok(raw) = std::fs::read_to_string(&pid_path) else {
         return;
     };
@@ -55,14 +55,14 @@ pub fn cleanup_stale_psiphon(work_dir: &Path) {
         let Ok(cmd) = std::fs::read_to_string(&cmdline_path) else {
             return;
         };
-        if !cmd.to_ascii_lowercase().contains("psiphon") {
+        if !cmd.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) {
             return;
         }
-        eprintln!("[alfredcore/psiphon] reaping stale psiphon pid={pid}");
+        eprintln!("[alfredcore] reaping stale {needle} pid={pid}");
         unsafe {
             let _ = kill(pid, SIGTERM);
         }
-        for _ in 0..20 {
+        for _ in 0..24 {
             if !Path::new(&cmdline_path).exists() {
                 return;
             }
@@ -80,8 +80,13 @@ pub fn cleanup_stale_psiphon(work_dir: &Path) {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let _ = pid;
+        let _ = (pid, needle);
     }
+}
+
+/// Terminate any orphaned Psiphon child previously recorded in `work_dir/psiphon.pid`.
+pub fn cleanup_stale_psiphon(work_dir: &Path) {
+    cleanup_stale_pid_file(work_dir, PSIPHON_PID_FILE, "psiphon");
 }
 
 /// Remove `work_dir/psiphon.pid` if it still points to `expected_pid`.
@@ -94,6 +99,41 @@ pub fn clear_psiphon_pid(work_dir: &Path, expected_pid: Option<u32>) {
             }
         }
     }
+}
+
+/// Self-heal a corrupted or poisoned Psiphon BoltDB datastore without touching `psiphon-servers.txt`.
+pub fn reset_psiphon_datastore(work_dir: &Path) {
+    let state_dir = work_dir.join("psiphon");
+    for name in ["psiphon.boltdb", "psiphon.boltdb.lock"] {
+        let p = state_dir.join(name);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    // Also wipe any nested BoltDB files created by older Psiphon versions.
+    if let Ok(entries) = std::fs::read_dir(&state_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("boltdb")
+                || path.extension().and_then(|e| e.to_str()) == Some("lock")
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    eprintln!("[alfredcore/psiphon] reset stale datastore in {} for clean reconnect", state_dir.display());
+}
+
+/// Parse a Psiphon JSON diagnostic notice line and return the active tunnel count when present.
+pub fn parse_tunnel_count_notice(line: &str) -> Option<u64> {
+    if !line.contains("\"Tunnels\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("noticeType").and_then(|x| x.as_str()) != Some("Tunnels") {
+        return None;
+    }
+    v.get("data")?.get("count")?.as_u64()
 }
 
 /// Gracefully stop a running Psiphon child (`SIGTERM` -> wait up to `1200ms` so it frees its
@@ -206,9 +246,7 @@ fn find_psiphon_bin() -> Result<String> {
     ))
 }
 
-/// Spawn `psiphon-tunnel-core` (discovered from `ALFRED_PSIPHON_BIN`, `AETHER_PSIPHON_BIN`, sibling dir, or `PATH`).
-/// Reaps any stale orphaned Psiphon PID first and binds child lifetime to parent via `PR_SET_PDEATHSIG`
-/// on Linux/Android so a killed parent can never leave an orphan locking the port or datastore.
+/// Spawn `psiphon-tunnel-core` with default replay behavior (backward-compatible helper).
 pub fn spawn_psiphon(
     work_dir: &Path,
     socks_port: u16,
@@ -216,6 +254,23 @@ pub fn spawn_psiphon(
     region: Option<&str>,
     entries_path: Option<&Path>,
     custom_dns: Option<&str>,
+) -> Result<Child> {
+    spawn_psiphon_tuned(work_dir, socks_port, upstream_socks, region, entries_path, custom_dns, false, false)
+}
+
+/// Spawn `psiphon-tunnel-core` tuned for fast region selection, strict mobile DPI resistance
+/// (`UseIndistinguishableTLS: true`), `PR_SET_PDEATHSIG` orphan prevention, and optional piped
+/// stdout/stderr for real-time `Tunnels` notice monitoring.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_psiphon_tuned(
+    work_dir: &Path,
+    socks_port: u16,
+    upstream_socks: Option<&str>,
+    region: Option<&str>,
+    entries_path: Option<&Path>,
+    custom_dns: Option<&str>,
+    force_disable_replay: bool,
+    pipe_notices: bool,
 ) -> Result<Child> {
     let bin = find_psiphon_bin()?;
     cleanup_stale_psiphon(work_dir);
@@ -238,6 +293,7 @@ pub fn spawn_psiphon(
         }
     }
 
+    let is_chained = upstream_socks.is_some();
     let mut cfg = json!({
         "DataRootDirectory": state_dir.to_string_lossy(),
         "LocalSocksProxyPort": socks_port,
@@ -248,6 +304,14 @@ pub fn spawn_psiphon(
         "ClientPlatform": client_platform(),
         "ClientVersion": "1",
         "EmitDiagnosticNotices": true,
+        // Fast parallel dialing + short retry pauses shave 5-10s off region connections.
+        "ConnectionWorkerPoolSize": if is_chained { 24 } else { 16 },
+        "TunnelPoolSize": 1,
+        "TunnelConnectTimeoutSeconds": if is_chained { 8 } else { 12 },
+        "EstablishTunnelPausePeriodSeconds": 1,
+        // Indistinguishable TLS fingerprints defeat strict mobile DPI.
+        "UseIndistinguishableTLS": true,
+        "DisableReplay": force_disable_replay,
     });
 
     if let Some(up) = upstream_socks {
@@ -277,8 +341,8 @@ pub fn spawn_psiphon(
     }
     cmd.current_dir(work_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stdout(if pipe_notices { Stdio::piped() } else { Stdio::inherit() })
+        .stderr(if pipe_notices { Stdio::piped() } else { Stdio::inherit() })
         .kill_on_drop(true);
 
     // Guarantee kernel kills Psiphon immediately if AlfredCore dies abruptly (SIGKILL / OOM / crash).
@@ -311,8 +375,9 @@ pub fn spawn_psiphon(
     }
 
     eprintln!(
-        "[alfredcore/psiphon] launching on 127.0.0.1:{socks_port} (upstream={})",
-        upstream_socks.unwrap_or("direct")
+        "[alfredcore/psiphon] launching on 127.0.0.1:{socks_port} (upstream={}, replay={})",
+        upstream_socks.unwrap_or("direct"),
+        if force_disable_replay { "fresh" } else { "cached" }
     );
     let child = cmd
         .spawn()
@@ -347,5 +412,22 @@ mod tests {
         let out2 = prepare_server_entries(&out, &dir).unwrap();
         assert_eq!(std::fs::read_to_string(&out2).unwrap(), "aaaa\nbbbb\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_tunnel_count_notice_extracts_count() {
+        assert_eq!(
+            parse_tunnel_count_notice(r#"{"noticeType":"Tunnels","data":{"count":1},"timestamp":"2026-12-27T00:00:00Z"}"#),
+            Some(1)
+        );
+        assert_eq!(
+            parse_tunnel_count_notice(r#"{"noticeType":"Tunnels","data":{"count":0}}"#),
+            Some(0)
+        );
+        assert_eq!(
+            parse_tunnel_count_notice(r#"{"noticeType":"Alert","data":{"message":"ok"}}"#),
+            None
+        );
+        assert_eq!(parse_tunnel_count_notice("plain log line"), None);
     }
 }

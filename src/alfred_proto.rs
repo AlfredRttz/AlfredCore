@@ -68,14 +68,22 @@ const TLS_CIPHER_SUITES: &[u8] = &[
     0xc0, 0x2f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 ];
 
-// Plausible mainstream SNI hostnames rotated per connection to blend with ordinary HTTPS traffic.
+// Plausible mainstream CDN/HTTPS SNI hostnames rotated per connection to blend with ordinary traffic.
 const COVER_SNIS: &[&str] = &[
-    "cloudflare-dns.com",
+    "www.cloudflare.com",
+    "cdnjs.cloudflare.com",
     "cdn.jsdelivr.net",
-    "fonts.googleapis.com",
+    "fonts.gstatic.com",
     "ajax.googleapis.com",
-    "assets.github.com",
+    "dl.google.com",
     "www.microsoft.com",
+    "www.apple.com",
+];
+
+// RFC 8701 GREASE codepoints (randomized per connection to break static JA3/JA4 signatures).
+const GREASE_VALUES: &[u16] = &[
+    0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a,
+    0x8a8a, 0x9a9a, 0xaaaa, 0xbaba, 0xcaca, 0xdada, 0xeaea, 0xfafa,
 ];
 
 // Custom extension type (0x0033 = key_share) used to carry the encrypted auth blob naturally inside ClientHello.
@@ -256,11 +264,36 @@ fn build_client_hello_record(
 ) -> Result<Vec<u8>> {
     let sni = COVER_SNIS[(OsRng.next_u64() as usize) % COVER_SNIS.len()];
     let sni_ext = build_sni_extension(sni);
-    // supported_versions (TLS 1.3 + 1.2) + alpn (h2, http/1.1)
-    let static_exts: &[u8] = &[
-        0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03, // supported_versions
+    let grease_cs = GREASE_VALUES[(OsRng.next_u64() as usize) % GREASE_VALUES.len()].to_be_bytes();
+    let grease_ext = GREASE_VALUES[(OsRng.next_u64() as usize) % GREASE_VALUES.len()].to_be_bytes();
+    let grease_grp = GREASE_VALUES[(OsRng.next_u64() as usize) % GREASE_VALUES.len()].to_be_bytes();
+
+    // Realistic Chrome/Android BoringSSL TLS 1.3 extensions (still 100% wire-compatible with v0.9.8+ servers).
+    let mut static_exts = Vec::with_capacity(96);
+    // GREASE empty extension
+    static_exts.extend_from_slice(&grease_ext);
+    static_exts.extend_from_slice(&[0x00, 0x00]);
+    // supported_versions (GREASE + TLS 1.3 + TLS 1.2)
+    static_exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x07, 0x06]);
+    static_exts.extend_from_slice(&grease_grp);
+    static_exts.extend_from_slice(&[0x03, 0x04, 0x03, 0x03]);
+    // supported_groups (GREASE + x25519 + secp256r1 + secp384r1)
+    static_exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08]);
+    static_exts.extend_from_slice(&grease_grp);
+    static_exts.extend_from_slice(&[0x00, 0x1d, 0x00, 0x17, 0x00, 0x18]);
+    // ec_point_formats (uncompressed)
+    static_exts.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+    // signature_algorithms (standard browser order)
+    static_exts.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x10, 0x00, 0x0e,
+        0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x08, 0x05, 0x05, 0x01, 0x08, 0x06,
+    ]);
+    // psk_key_exchange_modes (psk_dhe_ke)
+    static_exts.extend_from_slice(&[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]);
+    // alpn (h2, http/1.1)
+    static_exts.extend_from_slice(&[
         0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
-    ];
+    ]);
 
     // Auth plaintext: [unix_ts_be64][pad_len_be16][random_padding(16..=80B)]
     let pad_len = random_jitter_ms(16, 80) as usize;
@@ -279,19 +312,30 @@ fn build_client_hello_record(
         .encrypt(Nonce::from_slice(&early_iv), Payload { msg: &auth_pt, aad: &aad })
         .map_err(|_| anyhow!("early auth seal failed"))?;
 
-    let mut exts = Vec::with_capacity(sni_ext.len() + static_exts.len() + 4 + auth_ct.len());
+    // Randomized RFC 7685 TLS padding extension (0x0015) so ClientHello size varies realistically.
+    let tls_pad_len = random_jitter_ms(24, 192) as usize;
+    let mut exts = Vec::with_capacity(sni_ext.len() + static_exts.len() + 8 + auth_ct.len() + tls_pad_len);
     exts.extend_from_slice(&sni_ext);
-    exts.extend_from_slice(static_exts);
+    exts.extend_from_slice(&static_exts);
     exts.extend_from_slice(&EXT_KEY_SHARE);
     exts.extend_from_slice(&(auth_ct.len() as u16).to_be_bytes());
     exts.extend_from_slice(&auth_ct);
+    exts.extend_from_slice(&[0x00, 0x15]);
+    exts.extend_from_slice(&(tls_pad_len as u16).to_be_bytes());
+    exts.resize(exts.len() + tls_pad_len, 0);
 
-    let mut body = Vec::with_capacity(2 + 32 + 1 + 32 + TLS_CIPHER_SUITES.len() + 2 + 2 + exts.len());
+    let mut cipher_suites = Vec::with_capacity(2 + 2 + TLS_CIPHER_SUITES.len());
+    let cs_bytes_len = 2 + (TLS_CIPHER_SUITES.len() - 2);
+    cipher_suites.extend_from_slice(&(cs_bytes_len as u16).to_be_bytes());
+    cipher_suites.extend_from_slice(&grease_cs);
+    cipher_suites.extend_from_slice(&TLS_CIPHER_SUITES[2..]);
+
+    let mut body = Vec::with_capacity(2 + 32 + 1 + 32 + cipher_suites.len() + 2 + 2 + exts.len());
     body.extend_from_slice(&[0x03, 0x03]); // legacy_version = TLS 1.2
     body.extend_from_slice(eph_pub); // 32B Client Random = ephemeral X25519 pubkey
     body.push(32); // 32B Session ID len
     body.extend_from_slice(client_salt); // 32B Session ID = client_salt
-    body.extend_from_slice(TLS_CIPHER_SUITES);
+    body.extend_from_slice(&cipher_suites);
     body.extend_from_slice(&[0x01, 0x00]); // legacy compression methods: null
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
@@ -439,6 +483,9 @@ pub async fn client_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let server_static_pub = PublicKey::from(server_pub_bytes);
 
     let dh_static = eph_priv.diffie_hellman(&server_static_pub);
+    if dh_static.as_bytes().iter().all(|&b| b == 0) {
+        return Err(anyhow!("rejected weak/low-order server X25519 public key"));
+    }
     let mut client_salt = [0u8; 32];
     OsRng.fill_bytes(&mut client_salt);
 
@@ -472,6 +519,9 @@ pub async fn client_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     sh_full.extend_from_slice(&ccs);
 
     let dh_ephem = eph_priv.diffie_hellman(&PublicKey::from(server_eph_pub_bytes));
+    if dh_ephem.as_bytes().iter().all(|&b| b == 0) {
+        return Err(anyhow!("rejected weak/low-order server ephemeral X25519 key"));
+    }
     let transcript = transcript_digest(&ch_rec, &sh_full);
     let (mut keys, expected_finish) = derive_master_keys(
         dh_static.as_bytes(),
@@ -542,6 +592,10 @@ pub async fn server_handshake_with_key<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
     let client_eph_pub = PublicKey::from(client_eph_pub_bytes);
     let dh_static = server_static_priv.diffie_hellman(&client_eph_pub);
+    if dh_static.as_bytes().iter().all(|&b| b == 0) {
+        silent_probe_delay().await;
+        return Err(anyhow!("rejected weak/low-order client X25519 public key"));
+    }
     let (early_cipher, early_iv) = derive_early_aead(dh_static.as_bytes(), &client_salt)?;
     let mut aad = [0u8; 64];
     aad[..32].copy_from_slice(&client_eph_pub_bytes);

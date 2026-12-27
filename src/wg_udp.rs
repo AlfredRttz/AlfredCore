@@ -5,6 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,9 +19,10 @@ const MAX_PACKET: usize = 2048;
 const RACE_GROUP_SIZE: usize = 6;
 const RACE_TIMEOUT_FAST: Duration = Duration::from_millis(1600);
 const RACE_TIMEOUT_SLOW: Duration = Duration::from_millis(2400);
-const ACTIVE_TX_PROBE_AFTER: Duration = Duration::from_secs(20);
-const IDLE_PROBE_AFTER: Duration = Duration::from_secs(75);
-const PROBE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const ACTIVE_TX_PROBE_AFTER: Duration = Duration::from_secs(10);
+const IDLE_PROBE_AFTER: Duration = Duration::from_secs(55);
+const PROBE_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+const BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(90);
 const WG_UDP_BUF_BYTES: usize = 2 * 1024 * 1024;
 const BATCH_SIZE: usize = 64;
 const WARN_INTERVAL: Duration = Duration::from_secs(5);
@@ -362,9 +364,10 @@ async fn race_wave(
         let id_clone = Arc::clone(identity);
         let idx = base_index.wrapping_add(i as u32 + 1);
         let (ep_decoy, ep_label) = if mix_auto_wave0 {
-            match i % 3 {
-                0 => (Some(DecoyKind::Random), "junk"),
-                1 => (Some(DecoyKind::StunLike), "stun-decoy"),
+            match i % 6 {
+                0 | 3 => (Some(DecoyKind::StunLike), "stun-decoy"),
+                1 | 4 => (Some(DecoyKind::Random), "junk"),
+                2 => (Some(DecoyKind::DtlsLike), "dtls-decoy"),
                 _ => (None, "clean"),
             }
         } else {
@@ -436,21 +439,31 @@ pub async fn run_udp_session_with_ready(
     let mut wave: usize = 0;
     let mut idx_counter: u32 = 1;
     let mut last_good: Option<SocketAddr> = None;
+    let mut cooldowns: HashMap<SocketAddr, Instant> = HashMap::new();
     loop {
+        let now = Instant::now();
+        cooldowns.retain(|_, exp| *exp > now);
         let (decoy, decoy_label) = decoy_for_wave(obfs, wave);
         let mut group = Vec::with_capacity(RACE_GROUP_SIZE);
         if let Some(prev) = last_good.take() {
-            // Give the previously healthy endpoint one immediate retry alongside fresh alternates.
-            group.push(prev);
+            if !cooldowns.contains_key(&prev) {
+                group.push(prev);
+            }
         }
         let start = (wave * RACE_GROUP_SIZE) % endpoints.len();
-        for offset in 0..endpoints.len() {
-            if group.len() >= RACE_GROUP_SIZE {
-                break;
-            }
-            let ep = endpoints[(start + offset) % endpoints.len()];
-            if !group.contains(&ep) {
-                group.push(ep);
+        // Prefer endpoints NOT in blackhole cooldown first; fall back to all if every one cooled down.
+        for skip_cooled in [true, false] {
+            for offset in 0..endpoints.len() {
+                if group.len() >= RACE_GROUP_SIZE {
+                    break;
+                }
+                let ep = endpoints[(start + offset) % endpoints.len()];
+                if skip_cooled && cooldowns.contains_key(&ep) {
+                    continue;
+                }
+                if !group.contains(&ep) {
+                    group.push(ep);
+                }
             }
         }
         let keepalive_secs = random_keepalive_secs(14, 19);
@@ -498,10 +511,16 @@ pub async fn run_udp_session_with_ready(
             let _ = tx.send(true);
         }
         let established_at = Instant::now();
+        let rekey_decoy = if obfs == ObfsMode::Auto {
+            // WebRTC/STUN Binding Request cover blends in best on Iranian mobile carriers during rekeys.
+            Some(DecoyKind::StunLike)
+        } else {
+            decoy
+        };
         let outcome = run_established(
             &identity,
             winner,
-            decoy,
+            rekey_decoy,
             &mut tx_from_stack,
             &rx_to_stack,
         )
@@ -512,12 +531,15 @@ pub async fn run_udp_session_with_ready(
         match outcome {
             SessionEnd::Stopped => return Ok(()),
             SessionEnd::Reconnect(reason) => {
-                if established_at.elapsed() >= Duration::from_secs(30) {
+                let is_blackhole = reason.contains("probe") || reason.contains("unreachable");
+                if is_blackhole {
+                    cooldowns.insert(win_ep, Instant::now() + BLACKHOLE_COOLDOWN);
+                } else if established_at.elapsed() >= Duration::from_secs(30) {
                     last_good = Some(win_ep);
                 }
                 eprintln!("[alfredcore/wg] reconnecting ({reason})");
                 wave = wave.wrapping_add(1);
-                tokio::time::sleep(Duration::from_millis(random_jitter_ms(80, 200))).await;
+                tokio::time::sleep(Duration::from_millis(random_jitter_ms(40, 120))).await;
             }
         }
     }
