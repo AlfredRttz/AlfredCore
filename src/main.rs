@@ -33,6 +33,93 @@ fn parse_dns_ipv4(dns: Option<&str>) -> Ipv4Addr {
         .unwrap_or_else(|| Ipv4Addr::new(1, 1, 1, 1))
 }
 
+async fn resolve_peer_addr(peer: &str, ip_pref: &str) -> Result<SocketAddr> {
+    if let Ok(addr) = peer.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(peer)
+        .await
+        .with_context(|| format!("failed to resolve --peer '{peer}'"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!("--peer '{peer}' resolved to no addresses"));
+    }
+    let prefer_v6 = ip_pref.eq_ignore_ascii_case("v6");
+    if let Some(preferred) = addrs.iter().copied().find(|a| a.is_ipv6() == prefer_v6) {
+        return Ok(preferred);
+    }
+    Ok(addrs[0])
+}
+
+fn format_wireguard_conf(id: &warp::WarpIdentity, endpoint: &str, mtu: usize, dns: Ipv4Addr) -> String {
+    let mut addrs = format!("{}/32", id.ipv4.split('/').next().unwrap_or(&id.ipv4));
+    if !id.ipv6.trim().is_empty() {
+        let v6 = id.ipv6.split('/').next().unwrap_or(&id.ipv6).trim();
+        addrs.push_str(&format!(", {v6}/128"));
+    }
+    format!(
+        "[Interface]\nPrivateKey = {}\nAddress = {addrs}\nDNS = {dns}\nMTU = {mtu}\n# reserved = [{}, {}, {}]\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\nPersistentKeepalive = 15\n",
+        id.private_key, id.reserved[0], id.reserved[1], id.reserved[2], id.peer_public_key
+    )
+}
+
+fn format_singbox_export(id: &warp::WarpIdentity, bind: &str, endpoint: &str, mtu: usize) -> Result<String> {
+    let bind_addr: SocketAddr = bind.parse().unwrap_or_else(|_| "127.0.0.1:10808".parse().unwrap());
+    let (ep_host, ep_port) = endpoint
+        .parse::<SocketAddr>()
+        .map(|sa| (sa.ip().to_string(), sa.port()))
+        .unwrap_or_else(|_| {
+            endpoint
+                .rsplit_once(':')
+                .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.trim_matches(['[', ']']).to_string(), port)))
+                .unwrap_or_else(|| ("162.159.192.1".to_string(), 2408))
+        });
+    let mut local_addr = vec![format!("{}/32", id.ipv4.split('/').next().unwrap_or(&id.ipv4))];
+    if !id.ipv6.trim().is_empty() {
+        let v6 = id.ipv6.split('/').next().unwrap_or(&id.ipv6).trim();
+        local_addr.push(format!("{v6}/128"));
+    }
+    let out = serde_json::json!({
+        "alfredcore_socks_outbound": {
+            "type": "socks",
+            "tag": "alfredcore",
+            "server": bind_addr.ip().to_string(),
+            "server_port": bind_addr.port(),
+            "version": "5"
+        },
+        "native_wireguard_endpoint": {
+            "type": "wireguard",
+            "tag": "warp-alfredcore",
+            "address": local_addr,
+            "private_key": id.private_key,
+            "mtu": mtu,
+            "peers": [
+                {
+                    "address": ep_host,
+                    "port": ep_port,
+                    "public_key": id.peer_public_key,
+                    "allowed_ips": ["0.0.0.0/0", "::/0"],
+                    "reserved": id.reserved
+                }
+            ]
+        }
+    });
+    Ok(serde_json::to_string_pretty(&out)?)
+}
+
+fn upstream_socks_url(bind_addr: SocketAddr, raw_bind: &str) -> String {
+    let host = if bind_addr.ip().is_unspecified() {
+        if bind_addr.is_ipv6() {
+            format!("[::1]:{}", bind_addr.port())
+        } else {
+            format!("127.0.0.1:{}", bind_addr.port())
+        }
+    } else {
+        raw_bind.to_string()
+    };
+    format!("socks5://{host}")
+}
+
 fn spawn_psiphon_supervisor(
     work_dir: std::path::PathBuf,
     socks_port: u16,
@@ -124,14 +211,17 @@ async fn main() -> Result<()> {
     if cli.wow && cli.psiphon_only {
         return Err(anyhow!("cannot combine --wow and --psiphon-only"));
     }
+    if cli.wow && cli.protocol.eq_ignore_ascii_case("alfred") {
+        return Err(anyhow!("cannot combine --wow and --protocol alfred"));
+    }
 
-    // 1. Custom AlfredProto v1 encrypted anti-DPI TCP tunnel (works when UDP is completely blocked!)
+    // 1. Custom AlfredProto v2 encrypted anti-DPI TCP tunnel (works when UDP is completely blocked!)
     if cli.protocol.eq_ignore_ascii_case("alfred") {
         let peer = cli
             .peer
             .as_deref()
-            .ok_or_else(|| anyhow!("--protocol alfred requires --peer <VPS_IP:PORT>"))?;
-        let server_addr: SocketAddr = peer.parse().context("invalid --peer address for AlfredProto")?;
+            .ok_or_else(|| anyhow!("--protocol alfred requires --peer <VPS_HOST:PORT>"))?;
+        let server_addr = resolve_peer_addr(peer, &cli.ip).await?;
         let server_pubkey = cli
             .server_pubkey
             .clone()
@@ -139,23 +229,26 @@ async fn main() -> Result<()> {
             .ok_or_else(|| anyhow!("--protocol alfred requires --server-pubkey <BASE64_KEY>"))?;
 
         let bind_addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
-        let mut psiphon_child = if cli.psiphon {
+        let (psiphon_stop_tx, psiphon_sup) = if cli.psiphon {
             let pbind = cli.psiphon_bind.as_deref().unwrap_or("127.0.0.1:10808");
             let paddr: SocketAddr = pbind.parse().context("invalid --psiphon-bind address")?;
             if paddr.port() == bind_addr.port() {
                 return Err(anyhow!("--bind and --psiphon-bind cannot share port {}", bind_addr.port()));
             }
-            let upstream_url = format!("socks5://{}", cli.bind);
-            Some(psiphon::spawn_psiphon(
-                &cli.work_dir,
+            let upstream_url = upstream_socks_url(bind_addr, &cli.bind);
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let sup = spawn_psiphon_supervisor(
+                cli.work_dir.clone(),
                 paddr.port(),
-                Some(&upstream_url),
-                cli.psiphon_region.as_deref(),
-                cli.psiphon_server_entries.as_deref(),
-                cli.dns.as_deref(),
-            )?)
+                Some(upstream_url),
+                cli.psiphon_region.clone(),
+                cli.psiphon_server_entries.clone(),
+                cli.dns.clone(),
+                stop_rx,
+            );
+            (Some(stop_tx), Some(sup))
         } else {
-            None
+            (None, None)
         };
 
         let mode = UpstreamMode::AlfredProto {
@@ -164,26 +257,24 @@ async fn main() -> Result<()> {
         };
         let exit_code: Result<()> = tokio::select! {
             res = socks5::serve(&cli.bind, mode) => res,
-            status = async {
-                match psiphon_child.as_mut() {
-                    Some(child) => child.wait().await,
-                    None => std::future::pending().await,
-                }
-            } => Err(anyhow!("Psiphon exited: {status:?}")),
             _ = shutdown_signal() => {
                 eprintln!("[alfredcore] shutting down...");
                 Ok(())
             }
         };
-        if let Some(ref mut child) = psiphon_child {
-            let _ = child.kill().await;
+        if let Some(tx) = psiphon_stop_tx {
+            let _ = tx.send(true);
+        }
+        if let Some(sup) = psiphon_sup {
+            let _ = tokio::time::timeout(Duration::from_secs(3), sup).await;
         }
         return exit_code;
     }
 
     // 2. Ensure WARP X25519 identity
+    let export_mode = cli.show_keys || cli.export_wg || cli.export_singbox;
     let mut warp_identity: Option<Arc<warp::WarpIdentity>> = None;
-    if !cli.psiphon_only {
+    if !cli.psiphon_only || export_mode {
         match warp::ensure_identity(&cli.work_dir).await {
             Ok(id) => {
                 eprintln!(
@@ -193,23 +284,30 @@ async fn main() -> Result<()> {
                     if id.ipv6.is_empty() { "none" } else { &id.ipv6 },
                     id.reserved
                 );
-                if cli.show_keys {
-                    println!("{}", serde_json::to_string_pretty(&id)?);
+                if export_mode {
+                    let ep = cli
+                        .peer
+                        .as_deref()
+                        .or(state.last_endpoint.as_deref())
+                        .unwrap_or("162.159.192.1:2408");
+                    if cli.export_wg {
+                        print!("{}", format_wireguard_conf(&id, ep, mtu, dns_v4));
+                    } else if cli.export_singbox {
+                        println!("{}", format_singbox_export(&id, &cli.bind, ep, mtu)?);
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&id)?);
+                    }
                     return Ok(());
                 }
                 warp_identity = Some(Arc::new(id));
             }
             Err(err) => {
                 eprintln!("[alfredcore] WARP identity error: {err:#}");
-                if cli.show_keys || !cli.scan_only {
+                if export_mode || !cli.scan_only {
                     return Err(err.context("failed to initialize WARP identity (refusing silent direct fallback)"));
                 }
             }
         }
-    } else if cli.show_keys {
-        let id = warp::ensure_identity(&cli.work_dir).await?;
-        println!("{}", serde_json::to_string_pretty(&id)?);
-        return Ok(());
     }
 
     // 3. Endpoint list selection / scan
@@ -219,7 +317,7 @@ async fn main() -> Result<()> {
             eprintln!("[alfredcore] note: Cloudflare consumer MASQUE requires HTTP/3 + mTLS enrollment; using WARP WireGuard UDP (or use --protocol alfred for encrypted TCP)");
         }
         if let Some(peer) = &cli.peer {
-            match peer.parse::<SocketAddr>() {
+            match resolve_peer_addr(peer, &cli.ip).await {
                 Ok(addr) if addr.port() == 443 => {
                     eprintln!("[alfredcore] ignoring TCP-only pinned port 443 ({peer}) for WireGuard; racing UDP endpoints");
                 }
@@ -243,7 +341,15 @@ async fn main() -> Result<()> {
                 } else {
                     Duration::from_millis(2400)
                 };
-                let results = scanner::scan_endpoints(&cli.scan, timeout, 8, warp_identity.clone(), cached_ep).await;
+                let results = scanner::scan_endpoints_for_ip(
+                    &cli.scan,
+                    &cli.ip,
+                    timeout,
+                    8,
+                    warp_identity.clone(),
+                    cached_ep,
+                )
+                .await;
                 if let Some(best) = results.first() {
                     if best.verified {
                         eprintln!(
@@ -264,7 +370,7 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             } else {
-                endpoint_list = scanner::build_candidates(&cli.scan, cached_ep);
+                endpoint_list = scanner::build_candidates_for_ip(&cli.scan, &cli.ip, cached_ep);
                 eprintln!(
                     "[alfredcore] prepared {} UDP candidates for Happy Eyeballs racing (cached={})",
                     endpoint_list.len(),
@@ -308,7 +414,7 @@ async fn main() -> Result<()> {
                 bind_addr.port()
             ));
         }
-        let upstream_url = format!("socks5://{}", cli.bind);
+        let upstream_url = upstream_socks_url(bind_addr, &cli.bind);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let sup = spawn_psiphon_supervisor(
             cli.work_dir.clone(),
@@ -333,13 +439,12 @@ async fn main() -> Result<()> {
                 .await
                 .context("failed to initialize inner WARP identity for --wow")?,
         );
+        let outer_mtu = if mtu <= 1280 { 1280 } else { mtu.min(1380) };
+        let inner_mtu = (((outer_mtu.saturating_sub(60)) / 16) * 16).max(576);
         eprintln!(
-            "[alfredcore/wow] double-WARP active: outer={} -> inner={} (outer_mtu=1320, inner_mtu=1220)",
+            "[alfredcore/wow] double-WARP active: outer={} -> inner={} (outer_mtu={outer_mtu}, inner_mtu={inner_mtu})",
             id.ipv4, inner_id.ipv4
         );
-
-        let outer_mtu = 1320usize;
-        let inner_mtu = 1220usize;
 
         let (tx_outer_stack_to_wg, rx_outer_stack_to_wg) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
         let (tx_outer_wg_to_stack, rx_outer_wg_to_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
@@ -509,4 +614,54 @@ async fn main() -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_secs(3), sup).await;
     }
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_id() -> warp::WarpIdentity {
+        warp::WarpIdentity {
+            device_id: "dev-1".into(),
+            token: "tok".into(),
+            private_key: "AAAA".into(),
+            public_key: "BBBB".into(),
+            peer_public_key: "CCCC".into(),
+            ipv4: "172.16.0.2".into(),
+            ipv6: "2606:4700:110::2/128".into(),
+            endpoint: "engage.cloudflareclient.com:2408".into(),
+            reserved: [10, 20, 30],
+        }
+    }
+
+    #[test]
+    fn wireguard_and_singbox_exports_are_valid() {
+        let id = sample_id();
+        let conf = format_wireguard_conf(&id, "162.159.192.1:2408", 1280, Ipv4Addr::new(1, 1, 1, 1));
+        assert!(conf.contains("PrivateKey = AAAA"));
+        assert!(conf.contains("Address = 172.16.0.2/32, 2606:4700:110::2/128"));
+        assert!(conf.contains("# reserved = [10, 20, 30]"));
+        assert!(conf.contains("Endpoint = 162.159.192.1:2408"));
+
+        let sb = format_singbox_export(&id, "127.0.0.1:10808", "162.159.192.1:2408", 1280).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&sb).unwrap();
+        assert_eq!(val["alfredcore_socks_outbound"]["server_port"], 10808);
+        assert_eq!(val["native_wireguard_endpoint"]["peers"][0]["reserved"], serde_json::json!([10, 20, 30]));
+    }
+
+    #[test]
+    fn upstream_socks_url_rewrites_unspecified_bind() {
+        assert_eq!(
+            upstream_socks_url("0.0.0.0:10809".parse().unwrap(), "0.0.0.0:10809"),
+            "socks5://127.0.0.1:10809"
+        );
+        assert_eq!(
+            upstream_socks_url("[::]:10809".parse().unwrap(), "[::]:10809"),
+            "socks5://[::1]:10809"
+        );
+        assert_eq!(
+            upstream_socks_url("127.0.0.1:10809".parse().unwrap(), "127.0.0.1:10809"),
+            "socks5://127.0.0.1:10809"
+        );
+    }
 }

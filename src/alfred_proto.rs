@@ -40,7 +40,12 @@ use tokio::net::TcpStream;
 
 const MAX_TLS_RECORD_LEN: usize = 16384;
 const MAX_HANDSHAKE_LEN: usize = 4096;
-const MAX_PAYLOAD_CHUNK: usize = 1280;
+/// Maximum plaintext bytes carried in a single TLS 1.3 Application Data record.
+/// Fits comfortably inside `MAX_TLS_RECORD_LEN` (16384) with 3B frame header + 16B Poly1305 tag + padding.
+pub const MAX_PAYLOAD_CHUNK: usize = 16_000;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const TIMESTAMP_SKEW_SECS: i64 = 120;
 const REPLAY_CACHE_MAX: usize = 4096;
 const REPLAY_TTL: Duration = Duration::from_secs(300);
@@ -94,19 +99,42 @@ impl ReplayGuard {
             Err(poisoned) => poisoned.into_inner(),
         };
         let now = Instant::now();
-        if map.len() >= REPLAY_CACHE_MAX {
-            map.retain(|_, ts| now.duration_since(*ts) < REPLAY_TTL);
-            if map.len() >= REPLAY_CACHE_MAX {
-                map.clear();
-            }
-        }
         if let Some(&prev) = map.get(&salt) {
             if now.duration_since(prev) < REPLAY_TTL {
                 return false;
             }
         }
+        if map.len() >= REPLAY_CACHE_MAX {
+            map.retain(|_, ts| now.duration_since(*ts) < REPLAY_TTL);
+            if map.len() >= REPLAY_CACHE_MAX {
+                let mut by_age: Vec<([u8; 32], Instant)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                for (old_k, _) in by_age.into_iter().take(REPLAY_CACHE_MAX / 4) {
+                    map.remove(&old_k);
+                }
+            }
+        }
         map.insert(salt, now);
         true
+    }
+}
+
+/// Zeroizing container for a pre-decoded 32-byte server X25519 static private key.
+pub struct ServerStaticKey([u8; 32]);
+
+impl ServerStaticKey {
+    pub fn from_base64(priv_b64: &str) -> Result<Self> {
+        Ok(Self(decode_key32(priv_b64, "server_priv")?))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for ServerStaticKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
     }
 }
 
@@ -467,20 +495,29 @@ pub async fn client_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     Ok(keys)
 }
 
-/// Server-side AlfredProto v2 mutual PFS handshake with timestamp skew check, replay guard, and active-probe trap.
+/// Server-side AlfredProto v2 mutual PFS handshake with handshake timeout, timestamp skew check,
+/// post-auth replay guard (immune to unauthenticated cache-flush DoS), and active-probe trap.
 pub async fn server_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     server_priv_b64: &str,
     replay_guard: Option<&ReplayGuard>,
 ) -> Result<AlfredSessionKeys> {
-    let mut server_priv_bytes = decode_key32(server_priv_b64, "server_priv")?;
-    let server_static_priv = StaticSecret::from(server_priv_bytes);
-    zeroize_bytes(&mut server_priv_bytes);
+    let key = ServerStaticKey::from_base64(server_priv_b64)?;
+    server_handshake_with_key(stream, &key, replay_guard).await
+}
+
+/// Fast path accepting a pre-decoded `ServerStaticKey` (avoids per-connection Base64 decoding).
+pub async fn server_handshake_with_key<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    server_key: &ServerStaticKey,
+    replay_guard: Option<&ReplayGuard>,
+) -> Result<AlfredSessionKeys> {
+    let server_static_priv = StaticSecret::from(*server_key.as_bytes());
 
     let mut hdr = [0u8; 5];
-    if let Err(err) = stream.read_exact(&mut hdr).await {
-        return Err(err.into());
-    }
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut hdr))
+        .await
+        .map_err(|_| anyhow!("ClientHello header timeout"))??;
     if hdr[0] != 0x16 || hdr[1] != 0x03 {
         silent_probe_delay().await;
         return Err(anyhow!("rejected non-TLS ClientHello probe"));
@@ -491,7 +528,9 @@ pub async fn server_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         return Err(anyhow!("rejected invalid ClientHello length: {ch_len}"));
     }
     let mut ch_body = vec![0u8; ch_len];
-    stream.read_exact(&mut ch_body).await?;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut ch_body))
+        .await
+        .map_err(|_| anyhow!("ClientHello body timeout"))??;
 
     let (client_eph_pub_bytes, client_salt, auth_ct) = match parse_client_hello_body(&ch_body) {
         Ok(parsed) => parsed,
@@ -500,13 +539,6 @@ pub async fn server_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             return Err(err);
         }
     };
-
-    if let Some(guard) = replay_guard {
-        if !guard.check_and_insert(client_salt) {
-            silent_probe_delay().await;
-            return Err(anyhow!("rejected replayed AlfredProto v2 ClientHello"));
-        }
-    }
 
     let client_eph_pub = PublicKey::from(client_eph_pub_bytes);
     let dh_static = server_static_priv.diffie_hellman(&client_eph_pub);
@@ -531,6 +563,15 @@ pub async fn server_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     if (now - ts).abs() > TIMESTAMP_SKEW_SECS {
         silent_probe_delay().await;
         return Err(anyhow!("rejected stale/skewed ClientHello timestamp"));
+    }
+
+    // Record salt only AFTER cryptographic authentication + timestamp verification so
+    // unauthenticated probes cannot pollute or evict legitimate replay-guard entries.
+    if let Some(guard) = replay_guard {
+        if !guard.check_and_insert(client_salt) {
+            silent_probe_delay().await;
+            return Err(anyhow!("rejected replayed AlfredProto v2 ClientHello"));
+        }
     }
 
     // Generate per-connection ephemeral X25519 keypair for full Perfect Forward Secrecy.
@@ -571,7 +612,18 @@ pub async fn write_frame<W: AsyncWriteExt + Unpin>(
     cipher: &mut RatchetCipher,
     payload: &[u8],
 ) -> Result<()> {
-    write_typed_frame(writer, cipher, FRAME_TYPE_DATA, payload).await
+    let mut wire = Vec::with_capacity(5 + 3 + payload.len() + 160 + 16);
+    write_frame_with_buf(writer, cipher, payload, &mut wire).await
+}
+
+/// Zero-allocation frame writer reusing `wire` across calls.
+pub async fn write_frame_with_buf<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    cipher: &mut RatchetCipher,
+    payload: &[u8],
+    wire: &mut Vec<u8>,
+) -> Result<()> {
+    write_typed_frame_with_buf(writer, cipher, FRAME_TYPE_DATA, payload, wire).await
 }
 
 /// Transmit a covert traffic-shaping cover frame (transparently discarded by receiver).
@@ -582,35 +634,33 @@ pub async fn write_cover_frame<W: AsyncWriteExt + Unpin>(
     let cover_len = random_jitter_ms(24, 128) as usize;
     let mut noise = vec![0u8; cover_len];
     OsRng.fill_bytes(&mut noise);
-    write_typed_frame(writer, cipher, FRAME_TYPE_COVER, &noise).await
+    let mut wire = Vec::with_capacity(5 + 3 + cover_len + 160 + 16);
+    write_typed_frame_with_buf(writer, cipher, FRAME_TYPE_COVER, &noise, &mut wire).await
 }
 
-async fn write_typed_frame<W: AsyncWriteExt + Unpin>(
+async fn write_typed_frame_with_buf<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     cipher: &mut RatchetCipher,
     frame_type: u8,
     payload: &[u8],
+    wire: &mut Vec<u8>,
 ) -> Result<()> {
     if payload.len() > MAX_TLS_RECORD_LEN - 256 {
         return Err(anyhow!("payload too large: {}", payload.len()));
     }
-    let headroom = 1400usize.saturating_sub(3 + payload.len());
-    let pad_len = if headroom >= 16 {
-        random_jitter_ms(16, headroom.min(160) as u64) as usize
+    let headroom = MAX_TLS_RECORD_LEN.saturating_sub(16 + 3 + payload.len());
+    // Full traffic-shaping padding on small/interactive frames; lighter jitter on bulk TLS records.
+    let pad_len = if payload.len() < 1200 {
+        if headroom >= 16 {
+            random_jitter_ms(16, headroom.min(160) as u64) as usize
+        } else {
+            random_jitter_ms(0, headroom as u64) as usize
+        }
     } else {
-        random_jitter_ms(0, headroom as u64) as usize
+        random_jitter_ms(0, headroom.min(64) as u64) as usize
     };
-    let mut plain = Vec::with_capacity(3 + payload.len() + pad_len);
-    plain.push(frame_type);
-    plain.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    plain.extend_from_slice(payload);
-    if pad_len > 0 {
-        let start = plain.len();
-        plain.resize(start + pad_len, 0);
-        OsRng.fill_bytes(&mut plain[start..]);
-    }
-
-    let ct_len = plain.len() + 16; // ChaCha20-Poly1305 tag is 16 bytes
+    let pt_len = 3 + payload.len() + pad_len;
+    let ct_len = pt_len + 16; // ChaCha20-Poly1305 tag is 16 bytes
     if ct_len > MAX_TLS_RECORD_LEN {
         return Err(anyhow!("TLS record too large: {ct_len}"));
     }
@@ -621,22 +671,32 @@ async fn write_typed_frame<W: AsyncWriteExt + Unpin>(
         ((ct_len >> 8) & 0xFF) as u8,
         (ct_len & 0xFF) as u8,
     ];
-    let sealed = cipher.seal(&plain, &tls_hdr)?;
-    debug_assert_eq!(sealed.len(), ct_len);
 
-    let mut wire = Vec::with_capacity(5 + sealed.len());
+    wire.clear();
+    wire.reserve(5 + ct_len);
     wire.extend_from_slice(&tls_hdr);
-    wire.extend_from_slice(&sealed);
-    writer.write_all(&wire).await?;
+    wire.push(frame_type);
+    wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    wire.extend_from_slice(payload);
+    if pad_len > 0 {
+        let start = wire.len();
+        wire.resize(start + pad_len, 0);
+        OsRng.fill_bytes(&mut wire[start..]);
+    }
+    let tag = cipher.seal_in_place_detached(&mut wire[5..5 + pt_len], &tls_hdr)?;
+    wire.extend_from_slice(&tag);
+    writer.write_all(wire).await?;
     Ok(())
 }
 
-/// Receive and authenticate the next data frame from TLS 1.3 Application Data records (`17 03 03 ...`),
+/// Receive and authenticate the next data frame into caller-supplied `buf` (zero steady-state alloc),
 /// silently skipping any cover frames (`FRAME_TYPE_COVER`).
-pub async fn read_frame<R: AsyncReadExt + Unpin>(
+/// Returns the payload byte range `(start, end)` within `buf`, or `None` on clean EOF.
+pub async fn read_frame_into<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     cipher: &mut RatchetCipher,
-) -> Result<Option<Vec<u8>>> {
+    buf: &mut Vec<u8>,
+) -> Result<Option<(usize, usize)>> {
     loop {
         let mut tls_hdr = [0u8; 5];
         match reader.read_exact(&mut tls_hdr).await {
@@ -651,15 +711,17 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(
         if ct_len < 19 || ct_len > MAX_TLS_RECORD_LEN {
             return Err(anyhow!("invalid TLS record length: {ct_len}"));
         }
-        let mut ct = vec![0u8; ct_len];
-        reader.read_exact(&mut ct).await?;
-        let plain = cipher.open(&ct, &tls_hdr)?;
-        if plain.len() < 3 {
+        buf.resize(ct_len, 0);
+        reader.read_exact(&mut buf[..ct_len]).await?;
+        let pt_len = ct_len - 16;
+        let tag: [u8; 16] = buf[pt_len..ct_len].try_into()?;
+        cipher.open_in_place_detached(&mut buf[..pt_len], &tag, &tls_hdr)?;
+        if pt_len < 3 {
             return Err(anyhow!("truncated decrypted AlfredProto frame"));
         }
-        let ftype = plain[0];
-        let plen = u16::from_be_bytes([plain[1], plain[2]]) as usize;
-        if 3 + plen > plain.len() {
+        let ftype = buf[0];
+        let plen = u16::from_be_bytes([buf[1], buf[2]]) as usize;
+        if 3 + plen > pt_len {
             return Err(anyhow!("invalid decrypted payload length"));
         }
         if ftype == FRAME_TYPE_COVER {
@@ -668,8 +730,20 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(
         if ftype != FRAME_TYPE_DATA {
             return Err(anyhow!("unknown AlfredProto frame type: {ftype}"));
         }
-        return Ok(Some(plain[3..3 + plen].to_vec()));
+        return Ok(Some((3, 3 + plen)));
     }
+}
+
+/// Receive and authenticate the next data frame from TLS 1.3 Application Data records (`17 03 03 ...`),
+/// silently skipping any cover frames (`FRAME_TYPE_COVER`).
+pub async fn read_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    cipher: &mut RatchetCipher,
+) -> Result<Option<Vec<u8>>> {
+    let mut buf = Vec::with_capacity(2048);
+    Ok(read_frame_into(reader, cipher, &mut buf)
+        .await?
+        .map(|(s, e)| buf[s..e].to_vec()))
 }
 
 /// Encode a TCP dial target (`host:port` or IP) as `[ATYP][ADDR][PORT]`.
@@ -736,66 +810,127 @@ pub fn decode_target(buf: &[u8]) -> Result<String> {
     }
 }
 
-/// Dial an upstream TCP target via an `alfredcore-server` running AlfredProto v2 (TLS 1.3-camouflaged PFS).
+/// Open and authenticate an AlfredProto v2 TLS 1.3-camouflaged stream to `target`.
+pub async fn dial_tunnel(
+    server_addr: std::net::SocketAddr,
+    server_pub_b64: &str,
+    target: &str,
+) -> Result<(TcpStream, AlfredSessionKeys)> {
+    let mut remote = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(server_addr))
+        .await
+        .map_err(|_| anyhow!("timeout connecting to alfredcore-server {server_addr}"))?
+        .with_context(|| format!("failed to connect to alfredcore-server {server_addr}"))?;
+    let _ = remote.set_nodelay(true);
+
+    let keys = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let mut keys = client_handshake(&mut remote, server_pub_b64).await?;
+        let encoded_target = encode_target(target)?;
+        write_frame(&mut remote, &mut keys.tx, &encoded_target).await?;
+        let status = read_frame(&mut remote, &mut keys.rx)
+            .await?
+            .ok_or_else(|| anyhow!("server closed before connect reply"))?;
+        if status.first().copied() != Some(0x00) {
+            return Err(anyhow!("alfredcore-server failed to dial {target}"));
+        }
+        Ok::<_, anyhow::Error>(keys)
+    })
+    .await
+    .map_err(|_| anyhow!("alfredcore-server handshake/dial timeout for {target}"))??;
+
+    Ok((remote, keys))
+}
+
+/// Relay bytes bidirectionally between a plaintext local stream and an established AlfredProto v2 stream
+/// using zero-allocation reusable frame buffers and idle timeouts.
+pub async fn relay_tunnel(client: TcpStream, remote: TcpStream, keys: AlfredSessionKeys) -> Result<()> {
+    let (mut cr, mut cw) = client.into_split();
+    let (mut rr, mut rw) = remote.into_split();
+    let mut tx_cipher = keys.tx;
+    let mut rx_cipher = keys.rx;
+
+    let mut c2s = tokio::spawn(async move {
+        let mut buf = vec![0u8; MAX_PAYLOAD_CHUNK];
+        let mut wire = Vec::with_capacity(5 + 3 + MAX_PAYLOAD_CHUNK + 80);
+        let mut write_err = false;
+        loop {
+            match tokio::time::timeout(IDLE_TIMEOUT, cr.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if write_frame_with_buf(&mut rw, &mut tx_cipher, &buf[..n], &mut wire)
+                        .await
+                        .is_err()
+                    {
+                        write_err = true;
+                        break;
+                    }
+                }
+                _ => {
+                    write_err = true;
+                    break;
+                }
+            }
+        }
+        let _ = rw.shutdown().await;
+        write_err
+    });
+    let mut s2c = tokio::spawn(async move {
+        let mut rx_buf = Vec::with_capacity(MAX_TLS_RECORD_LEN);
+        let mut write_err = false;
+        loop {
+            match tokio::time::timeout(IDLE_TIMEOUT, read_frame_into(&mut rr, &mut rx_cipher, &mut rx_buf)).await {
+                Ok(Ok(Some((s, e)))) => {
+                    if cw.write_all(&rx_buf[s..e]).await.is_err() {
+                        write_err = true;
+                        break;
+                    }
+                }
+                Ok(Ok(None)) => break,
+                _ => {
+                    write_err = true;
+                    break;
+                }
+            }
+        }
+        let _ = cw.shutdown().await;
+        write_err
+    });
+
+    tokio::select! {
+        res = &mut c2s => {
+            if matches!(res, Ok(true) | Err(_)) {
+                s2c.abort();
+            } else {
+                let _ = s2c.await;
+            }
+        }
+        res = &mut s2c => {
+            if matches!(res, Ok(true) | Err(_)) {
+                c2s.abort();
+            } else {
+                let _ = c2s.await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dial an upstream TCP target via an `alfredcore-server` running AlfredProto v2 (TLS 1.3-camouflaged PFS)
+/// and reply on the SOCKS5 control stream before relaying.
 pub async fn client_connect_and_relay(
     mut client: TcpStream,
     server_addr: std::net::SocketAddr,
     server_pub_b64: &str,
     target: &str,
 ) -> Result<()> {
-    let mut remote = TcpStream::connect(server_addr)
-        .await
-        .with_context(|| format!("failed to connect to alfredcore-server {server_addr}"))?;
-    let _ = remote.set_nodelay(true);
-
-    let mut keys = client_handshake(&mut remote, server_pub_b64).await?;
-    let encoded_target = encode_target(target)?;
-    write_frame(&mut remote, &mut keys.tx, &encoded_target).await?;
-
-    let status = read_frame(&mut remote, &mut keys.rx)
-        .await?
-        .ok_or_else(|| anyhow!("server closed before connect reply"))?;
-    if status.first().copied() != Some(0x00) {
-        let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-        return Err(anyhow!("alfredcore-server failed to dial {target}"));
-    }
-
+    let (remote, keys) = match dial_tunnel(server_addr, server_pub_b64, target).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            return Err(err);
+        }
+    };
     client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-
-    let (mut cr, mut cw) = client.into_split();
-    let (mut rr, mut rw) = remote.into_split();
-    let mut tx_cipher = keys.tx;
-    let mut rx_cipher = keys.rx;
-
-    let c2s = tokio::spawn(async move {
-        let mut buf = [0u8; MAX_PAYLOAD_CHUNK];
-        loop {
-            match cr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if write_frame(&mut rw, &mut tx_cipher, &buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = rw.shutdown().await;
-    });
-    let s2c = tokio::spawn(async move {
-        loop {
-            match read_frame(&mut rr, &mut rx_cipher).await {
-                Ok(Some(chunk)) => {
-                    if cw.write_all(&chunk).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-        let _ = cw.shutdown().await;
-    });
-    let _ = tokio::join!(c2s, s2c);
-    Ok(())
+    relay_tunnel(client, remote, keys).await
 }
 
 /// Shared replay guard helper type alias for server binaries.
@@ -844,10 +979,38 @@ mod tests {
         drop(bad_c);
         assert!(server_handshake(&mut bad_s, &server_kp.private_b64, Some(&guard)).await.is_err());
 
-        // ReplayGuard rejects duplicate salt.
+        // ReplayGuard rejects duplicate salt and ignores cache-flush attempts (authenticated check).
         let salt = [0xABu8; 32];
         assert!(guard.check_and_insert(salt));
         assert!(!guard.check_and_insert(salt));
+
+        // Send a fake ClientHello carrying a known salt: must fail auth and must NOT consume the salt.
+        let fake_kp = generate_keypair();
+        let fake_priv = decode_key32(&fake_kp.private_b64, "fake_priv").unwrap();
+        let fake_pub = decode_key32(&fake_kp.public_b64, "fake_pub").unwrap();
+        let fresh_salt = [0xCDu8; 32];
+        let fake_ch = build_client_hello_record(&fake_pub, &fresh_salt, &fake_priv).unwrap();
+        let (mut probe_c, mut probe_s) = tokio::io::duplex(4096);
+        probe_c.write_all(&fake_ch).await.unwrap();
+        drop(probe_c);
+        assert!(server_handshake(&mut probe_s, &server_kp.private_b64, Some(&guard)).await.is_err());
+        assert!(guard.check_and_insert(fresh_salt));
+    }
+
+    #[tokio::test]
+    async fn bulk_16kb_frame_roundtrip_with_reusable_buffers() {
+        let mut tx = RatchetCipher::new([0x11u8; 32], [0x22u8; 12]);
+        let mut rx = RatchetCipher::new([0x11u8; 32], [0x22u8; 12]);
+        let payload: Vec<u8> = (0..MAX_PAYLOAD_CHUNK).map(|i| (i % 251) as u8).collect();
+        let mut wire = Vec::new();
+        write_frame_with_buf(&mut wire, &mut tx, &payload, &mut Vec::new()).await.unwrap();
+        assert!(wire.len() <= 5 + MAX_TLS_RECORD_LEN);
+        let mut rx_buf = Vec::new();
+        let (s, e) = read_frame_into(&mut wire.as_slice(), &mut rx, &mut rx_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rx_buf[s..e], payload.as_slice());
     }
 
     #[tokio::test]

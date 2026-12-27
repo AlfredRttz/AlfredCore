@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "alfredcore", version, about = "Ultra-lightweight Rust tunnel core for Android & Throne")]
+#[command(name = "alfredcore", version, about = "Ultra-lightweight cross-platform Rust tunnel core (Android, Linux, Windows, macOS)")]
 pub struct Cli {
-    /// Local SOCKS5 bind address (e.g. 127.0.0.1:10808)
+    /// Local mixed SOCKS5+HTTP proxy bind address (e.g. 127.0.0.1:10808 or [::1]:10808)
     #[arg(long, default_value = "127.0.0.1:10808")]
     pub bind: String,
 
@@ -73,7 +73,15 @@ pub struct Cli {
     #[arg(long)]
     pub show_keys: bool,
 
-    /// Anti-DPI obfuscation mode: auto, off, junk, pad, mimic-quic, or full
+    /// Export a standard WireGuard .conf file (for WireGuard Desktop/AmneziaWG/mobile) and exit
+    #[arg(long)]
+    pub export_wg: bool,
+
+    /// Export a ready-to-import sing-box / Throne / Hiddify JSON outbound snippet and exit
+    #[arg(long)]
+    pub export_singbox: bool,
+
+    /// Anti-DPI obfuscation mode: auto, off, junk, pad, stun, mimic-quic, or full
     #[arg(long, default_value = "auto")]
     pub obfs: String,
 
@@ -105,8 +113,11 @@ impl CoreState {
     pub fn save(&self, work_dir: &Path) {
         let _ = std::fs::create_dir_all(work_dir);
         let path = work_dir.join("alfredcore_state.json");
+        let tmp = work_dir.join("alfredcore_state.json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 }

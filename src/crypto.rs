@@ -2,8 +2,8 @@ use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Nonce,
+    aead::{Aead, AeadInPlace, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce, Tag,
 };
 use hkdf::Hkdf;
 use rand_core::OsRng;
@@ -160,6 +160,31 @@ impl RatchetCipher {
         self.counter = self.counter.checked_add(1).ok_or_else(|| anyhow!("nonce counter overflow"))?;
         Ok(pt)
     }
+
+    /// Zero-allocation in-place seal returning the detached 16-byte Poly1305 tag.
+    pub fn seal_in_place_detached(&mut self, buffer: &mut [u8], aad: &[u8]) -> Result<[u8; 16]> {
+        self.maybe_ratchet()?;
+        let nonce = self.current_nonce();
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(&nonce, aad, buffer)
+            .map_err(|_| anyhow!("ratchet AEAD in-place seal failed"))?;
+        self.counter = self.counter.checked_add(1).ok_or_else(|| anyhow!("nonce counter overflow"))?;
+        let mut out = [0u8; 16];
+        out.copy_from_slice(tag.as_slice());
+        Ok(out)
+    }
+
+    /// Zero-allocation in-place decrypt verifying the detached 16-byte Poly1305 tag.
+    pub fn open_in_place_detached(&mut self, buffer: &mut [u8], tag: &[u8; 16], aad: &[u8]) -> Result<()> {
+        self.maybe_ratchet()?;
+        let nonce = self.current_nonce();
+        self.cipher
+            .decrypt_in_place_detached(&nonce, aad, buffer, Tag::from_slice(tag))
+            .map_err(|_| anyhow!("ratchet AEAD authentication failed"))?;
+        self.counter = self.counter.checked_add(1).ok_or_else(|| anyhow!("nonce counter overflow"))?;
+        Ok(())
+    }
 }
 
 /// Stateful ChaCha20-Poly1305 AEAD cipher with explicit monotonic nonce counter (legacy v1 compat).
@@ -279,6 +304,28 @@ mod tests {
         let ct = tx.seal(b"protected", &aad).unwrap();
         let bad_aad = [0x17, 0x03, 0x03, 0x00, 0x21];
         assert!(rx.open(&ct, &bad_aad).is_err());
+    }
+
+    #[test]
+    fn ratchet_cipher_in_place_interoperates_with_allocating_api() {
+        let key = [0x55u8; 32];
+        let iv = [0xAAu8; 12];
+        let mut tx = RatchetCipher::new(key, iv);
+        let mut rx = RatchetCipher::new(key, iv);
+        let aad = [0x17, 0x03, 0x03, 0x01, 0x00];
+
+        let mut buf = b"zero-alloc-payload".to_vec();
+        let tag = tx.seal_in_place_detached(&mut buf, &aad).unwrap();
+        let mut wire = buf.clone();
+        wire.extend_from_slice(&tag);
+        assert_eq!(rx.open(&wire, &aad).unwrap(), b"zero-alloc-payload");
+
+        let mut rx2_buf = tx.seal(b"second-frame", &aad).unwrap();
+        let split = rx2_buf.len() - 16;
+        let t: [u8; 16] = rx2_buf[split..].try_into().unwrap();
+        rx2_buf.truncate(split);
+        rx.open_in_place_detached(&mut rx2_buf, &t, &aad).unwrap();
+        assert_eq!(rx2_buf, b"second-frame");
     }
 
     #[test]

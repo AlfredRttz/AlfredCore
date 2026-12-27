@@ -39,7 +39,55 @@ pub fn prepare_server_entries(src: &Path, work_dir: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Spawn `psiphon-tunnel-core` (path from `ALFRED_PSIPHON_BIN` or `AETHER_PSIPHON_BIN`).
+fn client_platform() -> &'static str {
+    if cfg!(target_os = "android") {
+        "Android"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    }
+}
+
+fn find_psiphon_bin() -> Result<String> {
+    if let Ok(bin) = std::env::var("ALFRED_PSIPHON_BIN").or_else(|_| std::env::var("AETHER_PSIPHON_BIN")) {
+        if !bin.trim().is_empty() {
+            return Ok(bin);
+        }
+    }
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["psiphon-tunnel-core.exe", "psiphon-tunnel-core"]
+    } else {
+        &["psiphon-tunnel-core", "libpsiphon-tunnel-core.so"]
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in candidates {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Ok(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in candidates {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Ok(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    Err(anyhow!(
+        "psiphon-tunnel-core not found; set ALFRED_PSIPHON_BIN (or place psiphon-tunnel-core beside alfredcore or on PATH)"
+    ))
+}
+
+/// Spawn `psiphon-tunnel-core` (discovered from `ALFRED_PSIPHON_BIN`, `AETHER_PSIPHON_BIN`, sibling dir, or `PATH`).
 pub fn spawn_psiphon(
     work_dir: &Path,
     socks_port: u16,
@@ -48,9 +96,7 @@ pub fn spawn_psiphon(
     entries_path: Option<&Path>,
     custom_dns: Option<&str>,
 ) -> Result<Child> {
-    let bin = std::env::var("ALFRED_PSIPHON_BIN")
-        .or_else(|_| std::env::var("AETHER_PSIPHON_BIN"))
-        .context("set ALFRED_PSIPHON_BIN or AETHER_PSIPHON_BIN to psiphon-tunnel-core binary")?;
+    let bin = find_psiphon_bin()?;
 
     let state_dir = work_dir.join("psiphon");
     std::fs::create_dir_all(&state_dir)?;
@@ -77,7 +123,7 @@ pub fn spawn_psiphon(
         "DisableLocalHTTPProxy": true,
         "PropagationChannelId": "FFFFFFFFFFFFFFFF",
         "SponsorId": "FFFFFFFFFFFFFFFF",
-        "ClientPlatform": "Android",
+        "ClientPlatform": client_platform(),
         "ClientVersion": "1",
         "EmitDiagnosticNotices": true,
     });

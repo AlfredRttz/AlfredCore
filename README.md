@@ -1,34 +1,63 @@
 # AlfredCore
 
-Ultra-lightweight **Rust** tunnel core built for **Android (`arm64-v8a`, `armeabi-v7a`, `x86_64`)** and **Linux (`x86_64`)**, powering the native `Alfred` outbound inside **ThroneForAndroid**.
+Ultra-lightweight **Rust** tunnel core built for **Android (`arm64-v8a`, `armeabi-v7a`, `x86_64`)**, **Linux (`x86_64` static musl, `aarch64`)**, **Windows (`x86_64` standalone static CRT)**, and **macOS**, powering the native `Alfred` outbound inside **ThroneForAndroid** and compatible with desktop proxy clients.
 
-## Highlights (`v0.9.8`)
-- **Tiny native footprint:** compiled with `opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"`, and trimmed `tokio` features (~1.6–2.8 MB stripped Android `.so`, zero Go runtime/GC overhead).
-- **Real WireGuard (`boringtun`) + Happy Eyeballs racing:** concurrent 4-way UDP endpoint racing with verified Noise handshakes, cached lowest-latency endpoint persistence, 2 MB OS `SO_RCVBUF`/`SO_SNDBUF` tuning, `ENOBUFS` resilience, and 2-way in-place liveness probing.
-- **Anti-DPI obfuscation (`--obfs`):** 6-profile rotating decoy bursts (`junk`, RFC 5389 `stun`/WebRTC Binding Request, RFC 9000 `quic-v1-initial` 1200B long-header, `clean`, `quic-decoy`, `dtls-decoy`), Cloudflare WARP 3-byte `reserved` headers, rekey cover packets, and jittered keepalives.
-- **WARP-in-WARP (`--wow`):** double WireGuard tunnel with outer-ready watch gating and large 1 MB outer UDP mux buffers for full-speed native TCP+UDP without Psiphon SSH overhead.
-- **High-BDP Dual-Stack `smoltcp` Bridge:** IPv4+IPv6 TCP (`512 KB`/`256 KB`) + UDP (`256 KB`/`1 MB`) + RFC 791/8200 UDP fragmentation & out-of-order reassembly, reusable zero-alloc TCP RX buffer, immediate `Notify` wakeup on both TCP & UDP outbound writes, adaptive idle polling for low mobile battery usage, and shared TTL DNS cache with in-flight query coalescing & fallback retry (`1.0.0.1` / `8.8.8.8`).
-- **Full RFC 1928 SOCKS5 (`CONNECT` + `UDP ASSOCIATE`)** with async non-blocking UDP domain resolution.
-- **AlfredProto v2 (`--protocol alfred` + `alfredcore-server`):** unblockable **TLS 1.3-camouflaged** encrypted TCP tunnel (`16 03 01` ClientHello -> `16 03 03` ServerHello + CCS -> `17 03 03` AppData with TLS header AAD), **Double-DH X25519 Perfect Forward Secrecy (PFS)**, implicit zero-plaintext-counter nonces, **automatic every-1024-frame HKDF key ratcheting** + volatile key zeroization, variable traffic-shaping padding + cover frames, `±120s` timestamp skew check, server-side anti-replay cache, and jittered silent active-probe trap.
-- **Psiphon Chaining Supervisor:** automatic zlib unpacking of `psiphon_servers.dat`, auto-respawn watchdog, Android 14+ Conscrypt `SSL_CERT_DIR` handling, and ISO exit region selection (`JP`, `DE`, `NL`, ..., or `AUTO`).
+## Highlights (`v0.9.9`)
+- **Tiny native footprint:** compiled with `opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"`, and trimmed `tokio` features (zero Go runtime/GC overhead; standalone Linux musl & Windows CRT-static builds need no extra runtime DLLs/glibc).
+- **Mixed SOCKS5 + HTTP Proxy on One Port (`--bind`):** speaks **RFC 1928 SOCKS5 (`CONNECT` + `UDP ASSOCIATE`)** AND **HTTP `CONNECT` / plain HTTP forward proxy** automatically on the same port—works out of the box with Throne, Nekoray/Nekobox, v2rayN, Clash/Mihomo, sing-box, Hiddify, browsers, Windows System Proxy, GNOME/KDE, `curl`, `git`, `pip`, and `npm`. Supports IPv4 loopback (`127.0.0.1`), IPv6 loopback (`[::1]`), and LAN binds (`0.0.0.0` / `[::]`).
+- **Universal Export Flags:** `--export-wg` outputs a ready-to-import WireGuard `.conf` (with `# reserved = [...]`), and `--export-singbox` outputs both a `socks` outbound and a native `wireguard` endpoint snippet for sing-box/Throne/Hiddify.
+- **High-Throughput `smoltcp` Dual-Stack Bridge:** symmetrical `512 KB / 512 KB` TCP buffers with `Nagle` disabled and `2 ms` ACK delay, contiguous zero-rotation TX staging, `256 KB / 1 MB` UDP buffers + RFC 791/8200 fragmentation & reassembly, dynamic `iface.poll_delay()` scheduling (sub-ms RTO accuracy + ultra-low idle CPU/battery), randomized ISNs/ephemeral ports, proper TCP half-close handling, and shared TTL DNS cache with in-flight coalescing + instant `NXDOMAIN`/`SERVFAIL` handling.
+- **Real WireGuard (`boringtun`) + Happy Eyeballs Racing:** concurrent 4-way IPv4/IPv6 UDP racing, cross-platform 2 MB OS `SO_RCVBUF`/`SO_SNDBUF` tuning (Linux, Android, macOS/BSD, Windows) + Windows `SIO_UDP_CONNRESET` suppression, per-OS `ENOBUFS` retry, `unanswered_tx_since` liveness probing (zero spurious post-idle rekeys), and hostname `--peer` resolution.
+- **Anti-DPI Obfuscation (`--obfs`):** 6-profile rotating decoy bursts (`junk`, RFC 5389 `stun`/WebRTC, RFC 9000 `quic-v1-initial` 1200B, `clean`, `quic-decoy`, `dtls-decoy`), Cloudflare WARP 3-byte `reserved` headers, rekey cover packets, and jittered keepalives.
+- **WARP-in-WARP (`--wow`):** double WireGuard tunnel with WireGuard-aligned MTU math, outer-ready watch gating that pauses inner timeouts during outer reconnects, and 1 MB outer UDP mux buffers.
+- **AlfredProto v2 (`--protocol alfred` + `alfredcore-server`):** TLS 1.3-camouflaged Double-DH X25519 PFS TCP tunnel with **16 KB bulk TLS records**, **zero-alloc in-place ratcheting AEAD** (rekey every 1024 frames), adaptive padding + cover frames, handshake/idle timeouts, **post-auth anti-replay cache** (immune to unauthenticated cache-flush DoS), jittered silent active-probe trap, `0600` key permissions, and `--max-conns` DoS protection.
+- **Cross-Platform Psiphon Supervisor:** accurate `ClientPlatform` per OS, auto-discovery (`ALFRED_PSIPHON_BIN`, `AETHER_PSIPHON_BIN`, sibling binary, or `PATH`), zlib unpacking of `psiphon_servers.dat`, and auto-respawn watchdog across all modes (including `--protocol alfred --psiphon`).
 
 ## Usage
+
+### Linux / Android
 ```bash
-# Scan fastest verified WARP UDP endpoint
-alfredcore --scan turbo --scan-only
+# Run mixed SOCKS5 + HTTP proxy over WARP (TCP + UDP)
+./alfredcore-linux-x86_64 --bind 127.0.0.1:10808 --work-dir ~/.alfredcore --protocol auto --scan turbo --obfs auto
 
-# Run local SOCKS5 (TCP + UDP) over WARP with rotating anti-DPI decoys
-alfredcore --bind 127.0.0.1:10808 --protocol auto --scan turbo --obfs auto
-
-# Run with STUN/WebRTC decoy mode
-alfredcore --bind 127.0.0.1:10808 --obfs stun
+# Export standard WireGuard config or sing-box/Throne JSON
+./alfredcore-linux-x86_64 --work-dir ~/.alfredcore --export-wg > warp.conf
+./alfredcore-linux-x86_64 --work-dir ~/.alfredcore --export-singbox
 
 # Run WARP-in-WARP (double WireGuard)
-alfredcore --bind 127.0.0.1:10808 --wow
+./alfredcore-linux-x86_64 --bind 127.0.0.1:10808 --work-dir ~/.alfredcore --wow
 
-# Chain Psiphon (Germany) over AlfredCore
+# Scan fastest verified WARP UDP endpoint
+./alfredcore-linux-x86_64 --work-dir ~/.alfredcore --scan turbo --scan-only
+```
+
+### Windows (PowerShell)
+```powershell
+# Standalone .exe (no Visual C++ Redistributable required)
+.\alfredcore-windows-x86_64.exe --bind 127.0.0.1:10808 --work-dir "$env:LOCALAPPDATA\AlfredCore" --protocol auto --scan turbo --obfs auto
+
+# Export WireGuard Desktop .conf or sing-box/v2rayN/Throne JSON
+.\alfredcore-windows-x86_64.exe --work-dir "$env:LOCALAPPDATA\AlfredCore" --export-wg > warp.conf
+```
+
+### Connecting Any Desktop Client
+- **Throne / Nekoray / Nekobox / v2rayN / Hiddify:** add a local `SOCKS5` (or `HTTP`) outbound pointing to `127.0.0.1:10808` (supports TCP + UDP via SOCKS5), or paste the `native_wireguard_endpoint` from `--export-singbox`.
+- **Windows / Linux System Proxy & CLI tools:** set `HTTP_PROXY=http://127.0.0.1:10808` and `HTTPS_PROXY=http://127.0.0.1:10808` (or `ALL_PROXY=socks5h://127.0.0.1:10808`).
+- **WireGuard / AmneziaWG Desktop:** import `warp.conf` generated by `--export-wg`.
+
+### AlfredProto v2 Server (VPS)
+```bash
+# Start server on VPS (prints --server-pubkey on startup; stores 0600 key in work-dir)
+./alfredcore-server-linux-x86_64 --listen 0.0.0.0:8443 --work-dir /etc/alfredcore --max-conns 1024
+
+# Connect from any client (supports IPv4, IPv6, or hostname)
+./alfredcore --bind 127.0.0.1:10808 --protocol alfred --peer vpn.example.com:8443 --server-pubkey <BASE64_KEY>
+```
+
+### Psiphon Chaining
+```bash
 ALFRED_PSIPHON_BIN=./libpsiphon-tunnel-core.so \
-  alfredcore --bind 127.0.0.1:10809 --psiphon --psiphon-bind 127.0.0.1:10808 \
+  ./alfredcore --bind 127.0.0.1:10809 --psiphon --psiphon-bind 127.0.0.1:10808 \
   --psiphon-region DE --psiphon-server-entries ./psiphon_servers.dat
 ```
 

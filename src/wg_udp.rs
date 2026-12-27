@@ -23,10 +23,35 @@ const PROBE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const WG_UDP_BUF_BYTES: usize = 2 * 1024 * 1024;
 const BATCH_SIZE: usize = 64;
 const WARN_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ENOBUFS_ERRNO: i32 = 105;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+const ENOBUFS_ERRNO: i32 = 55;
+#[cfg(target_os = "windows")]
+const ENOBUFS_ERRNO: i32 = 10055;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "windows",
+)))]
 const ENOBUFS_ERRNO: i32 = 105;
 
-/// Raise OS `SO_RCVBUF` and `SO_SNDBUF` on Linux/Android UDP sockets to avoid burst packet drops.
-/// Linux/Android silently clamps to `net.core.{r,w}mem_max` without requiring root.
+/// Bind a UDP socket matching the address family of `endpoint` (supports both IPv4 and IPv6 peers).
+pub async fn bind_udp_for(endpoint: SocketAddr) -> std::io::Result<UdpSocket> {
+    if endpoint.is_ipv6() {
+        UdpSocket::bind("[::]:0").await
+    } else {
+        UdpSocket::bind("0.0.0.0:0").await
+    }
+}
+
+/// Raise OS `SO_RCVBUF`/`SO_SNDBUF` on Linux, Android, macOS/BSD, and Windows UDP sockets
+/// to prevent burst packet drops, and disable Windows `SIO_UDP_CONNRESET` (10054).
 pub fn tune_udp_socket(sock: &UdpSocket, buf_bytes: usize) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -52,7 +77,90 @@ pub fn tune_udp_socket(sock: &UdpSocket, buf_bytes: usize) {
             let _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val as *const i32 as *const c_void, len);
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    {
+        use std::ffi::c_void;
+        use std::os::unix::io::AsRawFd;
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_SNDBUF: i32 = 0x1001;
+        const SO_RCVBUF: i32 = 0x1002;
+        extern "C" {
+            fn setsockopt(
+                socket: i32,
+                level: i32,
+                name: i32,
+                value: *const c_void,
+                option_len: u32,
+            ) -> i32;
+        }
+        let fd = sock.as_raw_fd();
+        let val = buf_bytes.min(i32::MAX as usize) as i32;
+        let len = std::mem::size_of::<i32>() as u32;
+        unsafe {
+            let _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &val as *const i32 as *const c_void, len);
+            let _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val as *const i32 as *const c_void, len);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawSocket;
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_SNDBUF: i32 = 0x1001;
+        const SO_RCVBUF: i32 = 0x1002;
+        const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const c_void,
+                optlen: i32,
+            ) -> i32;
+            fn WSAIoctl(
+                s: usize,
+                dw_io_control_code: u32,
+                lpv_in_buffer: *const c_void,
+                cb_in_buffer: u32,
+                lpv_out_buffer: *mut c_void,
+                cb_out_buffer: u32,
+                lpcb_bytes_returned: *mut u32,
+                lp_overlapped: *mut c_void,
+                lp_completion_routine: *mut c_void,
+            ) -> i32;
+        }
+        let s = sock.as_raw_socket() as usize;
+        let val = buf_bytes.min(i32::MAX as usize) as i32;
+        let len = std::mem::size_of::<i32>() as i32;
+        let mut disable_reset: u32 = 0;
+        let mut bytes_returned: u32 = 0;
+        unsafe {
+            let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, &val as *const i32 as *const c_void, len);
+            let _ = setsockopt(s, SOL_SOCKET, SO_SNDBUF, &val as *const i32 as *const c_void, len);
+            let _ = WSAIoctl(
+                s,
+                SIO_UDP_CONNRESET,
+                &mut disable_reset as *mut u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "windows",
+    )))]
     {
         let _ = (sock, buf_bytes);
     }
@@ -153,7 +261,7 @@ async fn attempt_handshake(
     decoy_label: &'static str,
 ) -> Option<HandshakeWinner> {
     let mut tunn = build_tunnel(&identity, keepalive_secs, index).ok()?;
-    let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    let socket = bind_udp_for(endpoint).await.ok()?;
     tune_udp_socket(&socket, WG_UDP_BUF_BYTES);
     socket.connect(endpoint).await.ok()?;
 
@@ -404,7 +512,7 @@ async fn run_established(
     let mut dst = vec![0u8; MAX_PACKET];
     let mut recv_buf = vec![0u8; MAX_PACKET];
     let mut last_rx = Instant::now();
-    let mut last_tx_data = Option::<Instant>::None;
+    let mut unanswered_tx_since = Option::<Instant>::None;
     let mut probe_sent_at = Option::<Instant>::None;
     let mut consecutive_udp_errs: u32 = 0;
     let mut rx_queue_drops: u64 = 0;
@@ -420,7 +528,9 @@ async fn run_established(
                 let Some(first_pkt) = maybe_pkt else {
                     return SessionEnd::Stopped;
                 };
-                last_tx_data = Some(Instant::now());
+                if unanswered_tx_since.is_none() {
+                    unanswered_tx_since = Some(Instant::now());
+                }
                 let mut cur = Some(first_pkt);
                 for _ in 0..BATCH_SIZE {
                     let Some(ip_pkt) = cur.take() else { break; };
@@ -449,9 +559,8 @@ async fn run_established(
                         return SessionEnd::Reconnect("liveness probe timeout");
                     }
                 } else {
-                    let active_tx = last_tx_data.is_some_and(|t| t.elapsed() < ACTIVE_TX_PROBE_AFTER);
-                    let need_probe = (active_tx && last_rx.elapsed() >= ACTIVE_TX_PROBE_AFTER)
-                        || last_rx.elapsed() >= IDLE_PROBE_AFTER;
+                    let tx_stalled = unanswered_tx_since.is_some_and(|t| t.elapsed() >= ACTIVE_TX_PROBE_AFTER);
+                    let need_probe = tx_stalled || last_rx.elapsed() >= IDLE_PROBE_AFTER;
                     if need_probe {
                         // Mask periodic 148-byte WireGuard rekey probes with 1 stealth decoy packet.
                         if let Some(kind) = rekey_decoy {
@@ -514,6 +623,7 @@ async fn run_established(
                                 match w.tunn.decapsulate(None, pkt, &mut dst) {
                                     TunnResult::WriteToNetwork(reply) => {
                                         last_rx = Instant::now();
+                                        unanswered_tx_since = None;
                                         probe_sent_at = None;
                                         apply_reserved(reply, identity.reserved);
                                         let _ = send_udp_resilient(&w.socket, reply).await;
@@ -525,6 +635,7 @@ async fn run_established(
                                     TunnResult::WriteToTunnelV4(ip_pkt, _)
                                     | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
                                         last_rx = Instant::now();
+                                        unanswered_tx_since = None;
                                         probe_sent_at = None;
                                         match rx_to_stack.try_send(ip_pkt.to_vec()) {
                                             Ok(()) => {}
@@ -538,6 +649,7 @@ async fn run_established(
                                     }
                                     TunnResult::Done => {
                                         last_rx = Instant::now();
+                                        unanswered_tx_since = None;
                                         probe_sent_at = None;
                                     }
                                     TunnResult::Err(_) => {

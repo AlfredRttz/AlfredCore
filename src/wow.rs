@@ -75,7 +75,7 @@ pub async fn run_inner_wg_over_outer_udp(
         let mut established = false;
         let started_at = Instant::now();
         let mut last_rx = Instant::now();
-        let mut last_tx_data = Option::<Instant>::None;
+        let mut unanswered_tx_since = Option::<Instant>::None;
         let mut probe_sent_at = Option::<Instant>::None;
         let mut outer_drops: u64 = 0;
         let mut inner_drops: u64 = 0;
@@ -93,11 +93,37 @@ pub async fn run_inner_wg_over_outer_udp(
         let mut rotate = false;
         while !rotate {
             tokio::select! {
+                changed = outer_ready.changed() => {
+                    if changed.is_err() {
+                        return Err(anyhow!("outer WARP readiness channel closed"));
+                    }
+                    if !*outer_ready.borrow() {
+                        // Outer tunnel dropped: pause inner timeout and wait for outer recovery
+                        // instead of spuriously rotating healthy inner endpoints.
+                        while !*outer_ready.borrow() {
+                            if outer_ready.changed().await.is_err() {
+                                return Err(anyhow!("outer WARP readiness channel closed"));
+                            }
+                        }
+                        eprintln!("[alfredcore/wow] outer WARP recovered; probing inner -> {ep}");
+                        if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut dst, true) {
+                            apply_reserved(pkt, inner_id.reserved);
+                            if outer_udp.tx.try_send((ep.ip(), ep.port(), pkt.to_vec())).is_ok() {
+                                outer_udp.wake.notify_one();
+                            }
+                            probe_sent_at = Some(Instant::now());
+                            last_rx = Instant::now();
+                            unanswered_tx_since = None;
+                        }
+                    }
+                }
                 maybe_pkt = tx_from_inner_stack.recv() => {
                     let Some(first_pkt) = maybe_pkt else {
                         return Ok(());
                     };
-                    last_tx_data = Some(Instant::now());
+                    if unanswered_tx_since.is_none() {
+                        unanswered_tx_since = Some(Instant::now());
+                    }
                     let mut cur = Some(first_pkt);
                     let mut sent_any = false;
                     for _ in 0..BATCH_SIZE {
@@ -137,6 +163,7 @@ pub async fn run_inner_wg_over_outer_udp(
                             match tunn.decapsulate(None, &pkt, &mut dst) {
                                 TunnResult::WriteToNetwork(reply) => {
                                     last_rx = Instant::now();
+                                    unanswered_tx_since = None;
                                     probe_sent_at = None;
                                     apply_reserved(reply, inner_id.reserved);
                                     if outer_udp.tx.try_send((ep.ip(), ep.port(), reply.to_vec())).is_ok() {
@@ -163,6 +190,7 @@ pub async fn run_inner_wg_over_outer_udp(
                                 TunnResult::WriteToTunnelV4(ip_pkt, _)
                                 | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
                                     last_rx = Instant::now();
+                                    unanswered_tx_since = None;
                                     probe_sent_at = None;
                                     if !established {
                                         established = true;
@@ -176,6 +204,7 @@ pub async fn run_inner_wg_over_outer_udp(
                                 }
                                 TunnResult::Done => {
                                     last_rx = Instant::now();
+                                    unanswered_tx_since = None;
                                     probe_sent_at = None;
                                 }
                                 TunnResult::Err(_) => {}
@@ -206,9 +235,8 @@ pub async fn run_inner_wg_over_outer_udp(
                                 continue;
                             }
                         } else {
-                            let active_tx = last_tx_data.is_some_and(|t| t.elapsed() < INNER_ACTIVE_TX_PROBE_AFTER);
-                            let need_probe = (active_tx && last_rx.elapsed() >= INNER_ACTIVE_TX_PROBE_AFTER)
-                                || last_rx.elapsed() >= INNER_IDLE_PROBE_AFTER;
+                            let tx_stalled = unanswered_tx_since.is_some_and(|t| t.elapsed() >= INNER_ACTIVE_TX_PROBE_AFTER);
+                            let need_probe = tx_stalled || last_rx.elapsed() >= INNER_IDLE_PROBE_AFTER;
                             if need_probe {
                                 if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut dst, true) {
                                     apply_reserved(pkt, inner_id.reserved);

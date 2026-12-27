@@ -1,8 +1,8 @@
 [package]
 name = "alfredcore"
-version = "0.9.8"
+version = "0.9.9"
 edition = "2021"
-description = "Ultra-lightweight Rust tunnel core (WARP WireGuard/boringtun, AlfredProto v1 anti-DPI TCP tunnel, smoltcp IPv4/IPv6 TCP+UDP stack, Psiphon chaining)"
+description = "Ultra-lightweight cross-platform Rust tunnel core (WARP WireGuard/boringtun, AlfredProto v2 TLS 1.3 PFS TCP tunnel, smoltcp IPv4/IPv6 TCP+UDP stack, mixed SOCKS5/HTTP proxy, Psiphon chaining)"
 license = "MIT"
 
 [lib]

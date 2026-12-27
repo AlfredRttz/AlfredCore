@@ -1,10 +1,9 @@
 use crate::warp::WarpIdentity;
-use crate::wg_udp::{apply_reserved, build_tunnel, strip_reserved};
+use crate::wg_udp::{apply_reserved, bind_udp_for, build_tunnel, strip_reserved};
 use boringtun::noise::TunnResult;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -38,6 +37,22 @@ pub const FALLBACK_ENDPOINTS: &[&str] = &[
     "162.159.195.3:908",
 ];
 
+/// Cloudflare WARP IPv6 UDP endpoints (used when `--ip v6` or pinned IPv6 peer).
+pub const FALLBACK_ENDPOINTS_V6: &[&str] = &[
+    "[2606:4700:d0::a29f:c001]:2408",
+    "[2606:4700:d0::a29f:c101]:500",
+    "[2606:4700:d1::a29f:c001]:4500",
+    "[2606:4700:d0::a29f:c301]:2408",
+];
+
+/// Return parsed IPv6 fallback WARP UDP endpoints.
+pub fn fallback_endpoints_v6() -> Vec<SocketAddr> {
+    FALLBACK_ENDPOINTS_V6
+        .iter()
+        .filter_map(|raw| raw.parse().ok())
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanResult {
     pub addr: SocketAddr,
@@ -55,9 +70,15 @@ pub fn fallback_endpoints() -> Vec<SocketAddr> {
 
 /// Build a deduplicated list of candidate UDP endpoints, starting with `preferred` (if any) and known defaults.
 pub fn build_candidates(mode: &str, preferred: Option<SocketAddr>) -> Vec<SocketAddr> {
+    build_candidates_for_ip(mode, "v4", preferred)
+}
+
+/// Build candidates honoring the requested IP family (`v4`, `v6`, or `both`).
+pub fn build_candidates_for_ip(mode: &str, ip_pref: &str, preferred: Option<SocketAddr>) -> Vec<SocketAddr> {
     let is_turbo = mode.eq_ignore_ascii_case("turbo");
     let hosts_per_prefix: usize = if is_turbo { 5 } else { 12 };
     let ports: &[u16] = if is_turbo { &WARP_PORTS[..4] } else { WARP_PORTS };
+    let v6_only = ip_pref.eq_ignore_ascii_case("v6");
 
     let mut out = Vec::new();
     if let Some(p) = preferred {
@@ -65,19 +86,28 @@ pub fn build_candidates(mode: &str, preferred: Option<SocketAddr>) -> Vec<Socket
             out.push(p);
         }
     }
+    if v6_only {
+        for fb in fallback_endpoints_v6() {
+            if !out.contains(&fb) {
+                out.push(fb);
+            }
+        }
+    }
     for fb in fallback_endpoints() {
         if !out.contains(&fb) {
             out.push(fb);
         }
     }
-    for (pi, p) in CF_PREFIXES.iter().enumerate() {
-        for hi in 0..hosts_per_prefix {
-            let last = ((pi * 37 + hi * 41 + 11) % 250 + 1) as u8;
-            let ip = IpAddr::V4(Ipv4Addr::new(p[0], p[1], p[2], last));
-            let port = ports[(pi + hi) % ports.len()];
-            let addr = SocketAddr::new(ip, port);
-            if !out.contains(&addr) {
-                out.push(addr);
+    if !v6_only {
+        for (pi, p) in CF_PREFIXES.iter().enumerate() {
+            for hi in 0..hosts_per_prefix {
+                let last = ((pi * 37 + hi * 41 + 11) % 250 + 1) as u8;
+                let ip = IpAddr::V4(Ipv4Addr::new(p[0], p[1], p[2], last));
+                let port = ports[(pi + hi) % ports.len()];
+                let addr = SocketAddr::new(ip, port);
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
             }
         }
     }
@@ -94,11 +124,23 @@ pub async fn scan_endpoints(
     identity: Option<Arc<WarpIdentity>>,
     preferred: Option<SocketAddr>,
 ) -> Vec<ScanResult> {
+    scan_endpoints_for_ip(mode, "v4", timeout, max_results, identity, preferred).await
+}
+
+/// IP-family-aware variant of `scan_endpoints` supporting `v4`, `v6`, or `both`.
+pub async fn scan_endpoints_for_ip(
+    mode: &str,
+    ip_pref: &str,
+    timeout: Duration,
+    max_results: usize,
+    identity: Option<Arc<WarpIdentity>>,
+    preferred: Option<SocketAddr>,
+) -> Vec<ScanResult> {
     let mut results = Vec::new();
     let is_turbo = mode.eq_ignore_ascii_case("turbo");
 
     if let Some(id) = identity {
-        let candidates = build_candidates(mode, preferred);
+        let candidates = build_candidates_for_ip(mode, ip_pref, preferred);
         let concurrency = if is_turbo { 16 } else { 12 };
         let sem = Arc::new(Semaphore::new(concurrency));
         let mut set = JoinSet::new();
@@ -119,7 +161,7 @@ pub async fn scan_endpoints(
                     _ => return None,
                 };
 
-                let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+                let sock = bind_udp_for(addr).await.ok()?;
                 sock.connect(addr).await.ok()?;
                 let start = Instant::now();
                 sock.send(&pkt).await.ok()?;

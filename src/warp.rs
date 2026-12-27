@@ -1,8 +1,10 @@
 use crate::crypto::generate_keypair;
-use anyhow::{anyhow, Result};
+use crate::obfuscate::random_jitter_ms;
+use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -26,7 +28,14 @@ impl WarpIdentity {
     pub fn is_valid(&self) -> bool {
         let priv_ok = B64.decode(self.private_key.trim()).map(|b| b.len() == 32).unwrap_or(false);
         let peer_ok = B64.decode(self.peer_public_key.trim()).map(|b| b.len() == 32).unwrap_or(false);
-        let ip_ok = !self.ipv4.trim().is_empty();
+        let ip_ok = self
+            .ipv4
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .parse::<Ipv4Addr>()
+            .is_ok();
         priv_ok && peer_ok && ip_ok
     }
 
@@ -47,12 +56,19 @@ impl WarpIdentity {
         Self::load_named(work_dir, IDENTITY_FILE)
     }
 
-    /// Write identity JSON atomically so process kills mid-write cannot corrupt it.
+    /// Write identity JSON atomically with owner-only permissions on Unix so crashes cannot corrupt it.
     pub fn save_named(&self, work_dir: &Path, filename: &str) -> Result<()> {
-        std::fs::create_dir_all(work_dir)?;
+        std::fs::create_dir_all(work_dir)
+            .with_context(|| format!("cannot create --work-dir '{}'", work_dir.display()))?;
         let path = work_dir.join(filename);
         let tmp = work_dir.join(format!("{filename}.tmp"));
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)
+            .with_context(|| format!("cannot write '{}' (pass a writable --work-dir)", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -99,9 +115,11 @@ pub async fn ensure_identity_at(work_dir: &Path, filename: &str) -> Result<WarpI
 
     let mut last_err: Option<anyhow::Error> = None;
     let mut reg_json: Option<Value> = None;
-    for (idx, delay_ms) in [0u64, 500, 1200].into_iter().enumerate() {
-        if delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    let mut next_delay_ms: Option<u64> = None;
+    for (idx, default_delay_ms) in [0u64, 500, 1200].into_iter().enumerate() {
+        let wait_ms = next_delay_ms.take().unwrap_or(default_delay_ms);
+        if wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(wait_ms + random_jitter_ms(0, 200))).await;
         }
         match client
             .post(WARP_REG_URL)
@@ -121,6 +139,16 @@ pub async fn ensure_identity_at(work_dir: &Path, filename: &str) -> Result<WarpI
             },
             Ok(resp) => {
                 let code = resp.status();
+                if code.as_u16() == 429 {
+                    if let Some(ra) = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        next_delay_ms = Some((ra.min(10)) * 1000);
+                    }
+                }
                 let body = resp.text().await.unwrap_or_default();
                 let err = anyhow!(
                     "WARP registration HTTP {code}: {}",
