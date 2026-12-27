@@ -223,9 +223,11 @@ fn spawn_psiphon_supervisor(
             }
         }
 
+        let is_chained = upstream_socks.is_some();
         let mut backoff_ms: u64 = 400;
         let mut stuck_attempts: u32 = 0;
         let mut force_disable_replay = false;
+        let mut prefer_fast_protocols = is_chained;
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -240,10 +242,11 @@ fn spawn_psiphon_supervisor(
                 dns.as_deref(),
                 force_disable_replay,
                 true,
+                prefer_fast_protocols,
             ) {
                 Ok(mut child) => {
                     let child_pid = child.id();
-                    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::channel::<u64>(64);
+                    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::channel::<Result<u64, ()>>(64);
                     if let Some(stdout) = child.stdout.take() {
                         let tx = notice_tx.clone();
                         tokio::spawn(async move {
@@ -251,7 +254,9 @@ fn spawn_psiphon_supervisor(
                             while let Ok(Some(line)) = lines.next_line().await {
                                 eprintln!("{line}");
                                 if let Some(cnt) = psiphon::parse_tunnel_count_notice(&line) {
-                                    let _ = tx.try_send(cnt);
+                                    let _ = tx.try_send(Ok(cnt));
+                                } else if psiphon::is_no_matching_server_notice(&line) {
+                                    let _ = tx.try_send(Err(()));
                                 }
                             }
                         });
@@ -263,7 +268,9 @@ fn spawn_psiphon_supervisor(
                             while let Ok(Some(line)) = lines.next_line().await {
                                 eprintln!("{line}");
                                 if let Some(cnt) = psiphon::parse_tunnel_count_notice(&line) {
-                                    let _ = tx.try_send(cnt);
+                                    let _ = tx.try_send(Ok(cnt));
+                                } else if psiphon::is_no_matching_server_notice(&line) {
+                                    let _ = tx.try_send(Err(()));
                                 }
                             }
                         });
@@ -282,23 +289,32 @@ fn spawn_psiphon_supervisor(
                                 psiphon::graceful_stop_child(&mut child, &work_dir).await;
                                 return;
                             }
-                            Some(cnt) = notice_rx.recv() => {
-                                if cnt > 0 {
-                                    if !tunnel_up {
-                                        eprintln!("[alfredcore/psiphon] tunnel ESTABLISHED (count={cnt})");
+                            Some(ev) = notice_rx.recv() => {
+                                match ev {
+                                    Ok(cnt) if cnt > 0 => {
+                                        if !tunnel_up {
+                                            eprintln!("[alfredcore/psiphon] tunnel ESTABLISHED (count={cnt})");
+                                        }
+                                        tunnel_up = true;
+                                        zero_since = None;
+                                        stuck_attempts = 0;
+                                        force_disable_replay = false;
+                                        backoff_ms = 400;
                                     }
-                                    tunnel_up = true;
-                                    zero_since = None;
-                                    stuck_attempts = 0;
-                                    force_disable_replay = false;
-                                    backoff_ms = 400;
-                                } else {
-                                    if tunnel_up {
-                                        eprintln!("[alfredcore/psiphon] tunnel dropped (count=0); monitoring recovery");
+                                    Ok(_) => {
+                                        if tunnel_up {
+                                            eprintln!("[alfredcore/psiphon] tunnel dropped (count=0); monitoring recovery");
+                                        }
+                                        tunnel_up = false;
+                                        if zero_since.is_none() {
+                                            zero_since = Some(std::time::Instant::now());
+                                        }
                                     }
-                                    tunnel_up = false;
-                                    if zero_since.is_none() {
-                                        zero_since = Some(std::time::Instant::now());
+                                    Err(()) => {
+                                        if !tunnel_up && prefer_fast_protocols {
+                                            restart_reason = Some("no viable fast-protocol servers");
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -306,6 +322,13 @@ fn spawn_psiphon_supervisor(
                                 psiphon::clear_psiphon_pid(&work_dir, child_pid);
                                 if started.elapsed() >= Duration::from_secs(30) && tunnel_up {
                                     backoff_ms = 400;
+                                } else if prefer_fast_protocols {
+                                    // Immediately widen to all protocols (incl. MEEK) if fast-only attempt failed.
+                                    prefer_fast_protocols = false;
+                                    force_disable_replay = true;
+                                    backoff_ms = 200;
+                                    eprintln!("[alfredcore/psiphon] fast protocols unavailable; falling back to all protocols");
+                                    break;
                                 } else {
                                     stuck_attempts = stuck_attempts.saturating_add(1);
                                     force_disable_replay = true;
@@ -319,13 +342,20 @@ fn spawn_psiphon_supervisor(
                             _ = watchdog.tick() => {
                                 let wg_ok = wg_ready_rx.as_ref().map(|r| *r.borrow()).unwrap_or(true);
                                 if !tunnel_up && wg_ok {
-                                    let limit = if started.elapsed() < Duration::from_secs(30) {
+                                    // Give fast-only (TLS-OSSH/OSSH/SSH) 8s before automatically widening to all protocols.
+                                    let limit = if prefer_fast_protocols {
+                                        Duration::from_secs(8)
+                                    } else if started.elapsed() < Duration::from_secs(30) {
                                         Duration::from_secs(18)
                                     } else {
                                         Duration::from_secs(20)
                                     };
                                     if zero_since.is_some_and(|t| t.elapsed() >= limit) {
-                                        restart_reason = Some("tunnel stuck at count=0");
+                                        restart_reason = if prefer_fast_protocols {
+                                            Some("fast-protocol timeout")
+                                        } else {
+                                            Some("tunnel stuck at count=0")
+                                        };
                                         break;
                                     }
                                 }
@@ -334,19 +364,32 @@ fn spawn_psiphon_supervisor(
                     }
 
                     if let Some(reason) = restart_reason {
-                        stuck_attempts = stuck_attempts.saturating_add(1);
-                        force_disable_replay = true;
-                        eprintln!(
-                            "[alfredcore/psiphon] watchdog restart ({reason}, attempt={stuck_attempts}); switching to fresh dial"
-                        );
-                        psiphon::graceful_stop_child(&mut child, &work_dir).await;
-                        if stuck_attempts >= 2 {
-                            psiphon::reset_psiphon_datastore(&work_dir);
-                            stuck_attempts = 0;
+                        if prefer_fast_protocols {
+                            prefer_fast_protocols = false;
+                            force_disable_replay = true;
+                            backoff_ms = 200;
+                            eprintln!(
+                                "[alfredcore/psiphon] {reason}; falling back seamlessly to all protocols (incl. MEEK)"
+                            );
+                            psiphon::graceful_stop_child(&mut child, &work_dir).await;
+                        } else {
+                            stuck_attempts = stuck_attempts.saturating_add(1);
+                            force_disable_replay = true;
+                            eprintln!(
+                                "[alfredcore/psiphon] watchdog restart ({reason}, attempt={stuck_attempts}); switching to fresh dial"
+                            );
+                            psiphon::graceful_stop_child(&mut child, &work_dir).await;
+                            if stuck_attempts >= 2 {
+                                psiphon::reset_psiphon_datastore(&work_dir);
+                                stuck_attempts = 0;
+                            }
                         }
                     }
                 }
                 Err(err) => {
+                    if prefer_fast_protocols {
+                        prefer_fast_protocols = false;
+                    }
                     stuck_attempts = stuck_attempts.saturating_add(1);
                     force_disable_replay = true;
                     eprintln!(

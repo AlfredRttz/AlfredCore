@@ -136,6 +136,16 @@ pub fn parse_tunnel_count_notice(line: &str) -> Option<u64> {
     v.get("data")?.get("count")?.as_u64()
 }
 
+/// Detect Psiphon notices indicating no matching servers exist for the restricted protocol list,
+/// so chain mode can immediately fall back to all protocols without waiting for a timeout.
+pub fn is_no_matching_server_notice(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("no viable")
+        || lower.contains("no matching server")
+        || lower.contains("available server entries: 0")
+        || lower.contains("candidate servers: 0")
+}
+
 /// Gracefully stop a running Psiphon child (`SIGTERM` -> wait up to `1200ms` so it frees its
 /// listening port and unlocks its BoltDB datastore -> `SIGKILL` fallback).
 pub async fn graceful_stop_child(child: &mut Child, work_dir: &Path) {
@@ -255,12 +265,13 @@ pub fn spawn_psiphon(
     entries_path: Option<&Path>,
     custom_dns: Option<&str>,
 ) -> Result<Child> {
-    spawn_psiphon_tuned(work_dir, socks_port, upstream_socks, region, entries_path, custom_dns, false, false)
+    spawn_psiphon_tuned(work_dir, socks_port, upstream_socks, region, entries_path, custom_dns, false, false, false)
 }
 
 /// Spawn `psiphon-tunnel-core` tuned for fast region selection, strict mobile DPI resistance
-/// (`UseIndistinguishableTLS: true`), `PR_SET_PDEATHSIG` orphan prevention, and optional piped
-/// stdout/stderr for real-time `Tunnels` notice monitoring.
+/// (`UseIndistinguishableTLS: true`), `PR_SET_PDEATHSIG` orphan prevention, optional fast
+/// protocol prioritization (`TLS-OSSH`/`OSSH`/`SSH` in `chain` mode, skipping slow `MEEK`),
+/// and optional piped stdout/stderr for real-time `Tunnels` notice monitoring.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_psiphon_tuned(
     work_dir: &Path,
@@ -271,6 +282,7 @@ pub fn spawn_psiphon_tuned(
     custom_dns: Option<&str>,
     force_disable_replay: bool,
     pipe_notices: bool,
+    prefer_fast_protocols: bool,
 ) -> Result<Child> {
     let bin = find_psiphon_bin()?;
     cleanup_stale_psiphon(work_dir);
@@ -316,6 +328,11 @@ pub fn spawn_psiphon_tuned(
 
     if let Some(up) = upstream_socks {
         cfg["UpstreamProxyURL"] = json!(up);
+    }
+    if is_chained && prefer_fast_protocols {
+        // Inside WireGuard/AlfredProto, direct obfuscated SSH protocols connect much faster
+        // and deliver higher speed than MEEK/CDN polling; caller falls back to all protocols if needed.
+        cfg["LimitTunnelProtocols"] = json!(["TLS-OSSH", "OSSH", "SSH"]);
     }
     if let Some(r) = region
         .map(str::trim)
@@ -375,9 +392,10 @@ pub fn spawn_psiphon_tuned(
     }
 
     eprintln!(
-        "[alfredcore/psiphon] launching on 127.0.0.1:{socks_port} (upstream={}, replay={})",
+        "[alfredcore/psiphon] launching on 127.0.0.1:{socks_port} (upstream={}, replay={}, protos={})",
         upstream_socks.unwrap_or("direct"),
-        if force_disable_replay { "fresh" } else { "cached" }
+        if force_disable_replay { "fresh" } else { "cached" },
+        if is_chained && prefer_fast_protocols { "fast(TLS-OSSH/OSSH/SSH)" } else { "all" }
     );
     let child = cmd
         .spawn()
@@ -429,5 +447,12 @@ mod tests {
             None
         );
         assert_eq!(parse_tunnel_count_notice("plain log line"), None);
+    }
+
+    #[test]
+    fn no_matching_server_notice_detected() {
+        assert!(is_no_matching_server_notice(r#"{"noticeType":"Info","data":{"message":"no viable server entries"}}"#));
+        assert!(is_no_matching_server_notice("available server entries: 0"));
+        assert!(!is_no_matching_server_notice(r#"{"noticeType":"Tunnels","data":{"count":1}}"#));
     }
 }
