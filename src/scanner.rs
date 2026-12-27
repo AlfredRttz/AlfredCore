@@ -141,7 +141,7 @@ pub async fn scan_endpoints_for_ip(
 
     if let Some(id) = identity {
         let candidates = build_candidates_for_ip(mode, ip_pref, preferred);
-        let concurrency = if is_turbo { 16 } else { 12 };
+        let concurrency = if is_turbo { 32 } else { 24 };
         let sem = Arc::new(Semaphore::new(concurrency));
         let mut set = JoinSet::new();
 
@@ -185,9 +185,39 @@ pub async fn scan_endpoints_for_ip(
             });
         }
 
-        while let Some(res) = set.join_next().await {
+        // Fast early return: abort as soon as 3 endpoints verify, OR within 220ms of the
+        // first verified hit so we pick the lowest-RTT endpoint without waiting on dead ones.
+        let grace_after_first = if is_turbo {
+            Duration::from_millis(220)
+        } else {
+            Duration::from_millis(450)
+        };
+        let mut first_hit_at: Option<Instant> = None;
+        loop {
+            let next_res = if let Some(hit_at) = first_hit_at {
+                let rem = grace_after_first.saturating_sub(hit_at.elapsed());
+                if rem.is_zero() {
+                    set.abort_all();
+                    break;
+                }
+                match tokio::time::timeout(rem, set.join_next()).await {
+                    Ok(opt) => opt,
+                    Err(_) => {
+                        set.abort_all();
+                        break;
+                    }
+                }
+            } else {
+                set.join_next().await
+            };
+            let Some(res) = next_res else {
+                break;
+            };
             if let Ok(Some(item)) = res {
                 results.push(item);
+                if first_hit_at.is_none() {
+                    first_hit_at = Some(Instant::now());
+                }
                 if is_turbo && results.len() >= 3 {
                     set.abort_all();
                     break;

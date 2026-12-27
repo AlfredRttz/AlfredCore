@@ -128,9 +128,16 @@ fn spawn_psiphon_supervisor(
     entries_path: Option<std::path::PathBuf>,
     dns: Option<String>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    upstream_ready: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut backoff_secs: u64 = 1;
+        if let Some(rx) = upstream_ready {
+            tokio::select! {
+                _ = stop_rx.changed() => return,
+                _ = tokio::time::timeout(Duration::from_secs(5), rx) => {}
+            }
+        }
+        let mut backoff_ms: u64 = 500;
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -145,35 +152,39 @@ fn spawn_psiphon_supervisor(
                 dns.as_deref(),
             ) {
                 Ok(mut child) => {
+                    let child_pid = child.id();
                     tokio::select! {
                         _ = stop_rx.changed() => {
-                            let _ = child.kill().await;
+                            psiphon::graceful_stop_child(&mut child, &work_dir).await;
                             break;
                         }
                         status = child.wait() => {
+                            psiphon::clear_psiphon_pid(&work_dir, child_pid);
                             if started.elapsed() >= Duration::from_secs(30) {
-                                backoff_secs = 1;
+                                backoff_ms = 500;
                             }
                             eprintln!(
-                                "[alfredcore/psiphon] exited ({status:?}); auto-restarting in {backoff_secs}s to stay alive"
+                                "[alfredcore/psiphon] exited ({status:?}); auto-restarting in {}ms to stay alive",
+                                backoff_ms
                             );
                         }
                     }
                 }
                 Err(err) => {
                     eprintln!(
-                        "[alfredcore/psiphon] spawn error: {err:#}; retrying in {backoff_secs}s"
+                        "[alfredcore/psiphon] spawn error: {err:#}; retrying in {}ms",
+                        backoff_ms
                     );
                 }
             }
             tokio::select! {
                 _ = stop_rx.changed() => break,
-                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
             }
-            backoff_secs = match backoff_secs {
-                1 => 2,
-                2 => 5,
-                _ => 10,
+            backoff_ms = match backoff_ms {
+                0..=500 => 1000,
+                501..=1000 => 2000,
+                _ => 5000,
             };
         }
     })
@@ -229,6 +240,7 @@ async fn main() -> Result<()> {
             .ok_or_else(|| anyhow!("--protocol alfred requires --server-pubkey <BASE64_KEY>"))?;
 
         let bind_addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
         let (psiphon_stop_tx, psiphon_sup) = if cli.psiphon {
             let pbind = cli.psiphon_bind.as_deref().unwrap_or("127.0.0.1:10808");
             let paddr: SocketAddr = pbind.parse().context("invalid --psiphon-bind address")?;
@@ -245,9 +257,11 @@ async fn main() -> Result<()> {
                 cli.psiphon_server_entries.clone(),
                 cli.dns.clone(),
                 stop_rx,
+                Some(bound_rx),
             );
             (Some(stop_tx), Some(sup))
         } else {
+            drop(bound_rx);
             (None, None)
         };
 
@@ -256,7 +270,7 @@ async fn main() -> Result<()> {
             server_pubkey: Arc::new(server_pubkey),
         };
         let exit_code: Result<()> = tokio::select! {
-            res = socks5::serve(&cli.bind, mode) => res,
+            res = socks5::serve_with_ready(&cli.bind, mode, Some(bound_tx)) => res,
             _ = shutdown_signal() => {
                 eprintln!("[alfredcore] shutting down...");
                 Ok(())
@@ -337,9 +351,9 @@ async fn main() -> Result<()> {
         if endpoint_list.is_empty() {
             if cli.scan_only {
                 let timeout = if cli.scan.eq_ignore_ascii_case("turbo") {
-                    Duration::from_millis(1400)
+                    Duration::from_millis(1000)
                 } else {
-                    Duration::from_millis(2400)
+                    Duration::from_millis(1800)
                 };
                 let results = scanner::scan_endpoints_for_ip(
                     &cli.scan,
@@ -392,6 +406,7 @@ async fn main() -> Result<()> {
             cli.psiphon_server_entries.clone(),
             cli.dns.clone(),
             stop_rx,
+            None,
         );
         shutdown_signal().await;
         eprintln!("[alfredcore] shutting down Psiphon...");
@@ -403,6 +418,7 @@ async fn main() -> Result<()> {
     let bind_addr: SocketAddr = cli.bind.parse().context("invalid --bind address")?;
 
     // 5. Chain mode (AlfredCore SOCKS5 TCP+UDP on --bind, supervised Psiphon TCP on --psiphon-bind)
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
     let (psiphon_stop_tx, psiphon_sup) = if cli.psiphon {
         let pbind = cli.psiphon_bind.as_deref().unwrap_or("127.0.0.1:10808");
         let paddr: SocketAddr = pbind.parse().context("invalid --psiphon-bind address")?;
@@ -424,9 +440,11 @@ async fn main() -> Result<()> {
             cli.psiphon_server_entries.clone(),
             cli.dns.clone(),
             stop_rx,
+            Some(bound_rx),
         );
         (Some(stop_tx), Some(sup))
     } else {
+        drop(bound_rx);
         (None, None)
     };
 
@@ -534,7 +552,7 @@ async fn main() -> Result<()> {
             has_ipv6: false,
         };
         let exit_code: Result<()> = tokio::select! {
-            res = socks5::serve(&cli.bind, mode) => res,
+            res = socks5::serve_with_ready(&cli.bind, mode, Some(bound_tx)) => res,
             _ = &mut outer_wg_task => Err(anyhow!("outer WARP task exited")),
             _ = &mut outer_stack_task => Err(anyhow!("outer netstack task exited")),
             _ = &mut inner_wg_task => Err(anyhow!("inner WARP task exited")),
@@ -585,7 +603,7 @@ async fn main() -> Result<()> {
         has_ipv6: allow_v6,
     };
     let exit_code: Result<()> = tokio::select! {
-        res = socks5::serve(&cli.bind, mode) => {
+        res = socks5::serve_with_ready(&cli.bind, mode, Some(bound_tx)) => {
             if let Err(ref err) = res {
                 eprintln!("[alfredcore] listener error: {err:#}");
             }

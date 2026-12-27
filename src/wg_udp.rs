@@ -15,8 +15,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 const MAX_PACKET: usize = 2048;
-const RACE_GROUP_SIZE: usize = 4;
-const RACE_TIMEOUT: Duration = Duration::from_millis(3500);
+const RACE_GROUP_SIZE: usize = 6;
+const RACE_TIMEOUT_FAST: Duration = Duration::from_millis(1600);
+const RACE_TIMEOUT_SLOW: Duration = Duration::from_millis(2400);
 const ACTIVE_TX_PROBE_AFTER: Duration = Duration::from_secs(20);
 const IDLE_PROBE_AFTER: Duration = Duration::from_secs(75);
 const PROBE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -245,9 +246,9 @@ fn decoy_for_wave(obfs: ObfsMode, wave: usize) -> (Option<DecoyKind>, &'static s
     match wave % 6 {
         0 => (Some(DecoyKind::Random), "junk"),
         1 => (Some(DecoyKind::StunLike), "stun-decoy"),
-        2 => (Some(DecoyKind::QuicInitialLike), "quic-v1-initial"),
-        3 => (None, "clean"),
-        4 => (Some(DecoyKind::QuicLike), "quic-decoy"),
+        2 => (None, "clean"),
+        3 => (Some(DecoyKind::QuicLike), "quic-decoy"),
+        4 => (Some(DecoyKind::QuicInitialLike), "quic-v1-initial"),
         _ => (Some(DecoyKind::DtlsLike), "dtls-decoy"),
     }
 }
@@ -259,21 +260,27 @@ async fn attempt_handshake(
     keepalive_secs: u16,
     decoy: Option<DecoyKind>,
     decoy_label: &'static str,
+    race_timeout: Duration,
 ) -> Option<HandshakeWinner> {
     let mut tunn = build_tunnel(&identity, keepalive_secs, index).ok()?;
     let socket = bind_udp_for(endpoint).await.ok()?;
     tune_udp_socket(&socket, WG_UDP_BUF_BYTES);
     socket.connect(endpoint).await.ok()?;
 
-    // Standards-compatible pre-handshake decoy burst with jittered spacing (breaks static first-packet DPI).
+    // Compact, low-latency pre-handshake decoy burst (breaks static first-packet DPI
+    // in ~10-20ms instead of 80-140ms).
     if let Some(kind) = decoy {
-        let count = random_jitter_ms(3, 5) as usize;
+        let count = if kind == DecoyKind::QuicInitialLike {
+            random_jitter_ms(1, 2) as usize
+        } else {
+            random_jitter_ms(2, 3) as usize
+        };
         let burst = build_decoy_burst(kind, count);
         for pkt in burst {
             let _ = socket.send(&pkt).await;
-            tokio::time::sleep(Duration::from_millis(random_jitter_ms(4, 24))).await;
+            tokio::time::sleep(Duration::from_millis(random_jitter_ms(2, 8))).await;
         }
-        tokio::time::sleep(Duration::from_millis(random_jitter_ms(6, 22))).await;
+        tokio::time::sleep(Duration::from_millis(random_jitter_ms(2, 6))).await;
     }
 
     let mut dst = vec![0u8; MAX_PACKET];
@@ -289,7 +296,7 @@ async fn attempt_handshake(
     send_udp_resilient(&socket, &init).await.ok()?;
 
     let mut recv_buf = vec![0u8; MAX_PACKET];
-    let deadline = Instant::now() + RACE_TIMEOUT;
+    let deadline = Instant::now() + race_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -336,7 +343,10 @@ async fn attempt_handshake(
     }
 }
 
-/// Race a wave of up to 4 candidate endpoints concurrently (Happy Eyeballs) and return the first verified winner.
+/// Race a wave of up to 6 candidate endpoints concurrently (Happy Eyeballs) and return the first verified winner.
+/// When `mix_auto_wave0` is true (`--obfs auto`, wave 0), pairs `junk`, `stun-decoy`, and `clean`
+/// across the 6 parallel sockets so whichever strategy the network allows wins immediately on wave 0.
+#[allow(clippy::too_many_arguments)]
 async fn race_wave(
     identity: &Arc<WarpIdentity>,
     candidates: &[SocketAddr],
@@ -344,13 +354,24 @@ async fn race_wave(
     keepalive_secs: u16,
     decoy: Option<DecoyKind>,
     decoy_label: &'static str,
+    race_timeout: Duration,
+    mix_auto_wave0: bool,
 ) -> Option<HandshakeWinner> {
     let mut set = JoinSet::new();
     for (i, &ep) in candidates.iter().enumerate() {
         let id_clone = Arc::clone(identity);
         let idx = base_index.wrapping_add(i as u32 + 1);
+        let (ep_decoy, ep_label) = if mix_auto_wave0 {
+            match i % 3 {
+                0 => (Some(DecoyKind::Random), "junk"),
+                1 => (Some(DecoyKind::StunLike), "stun-decoy"),
+                _ => (None, "clean"),
+            }
+        } else {
+            (decoy, decoy_label)
+        };
         set.spawn(async move {
-            attempt_handshake(id_clone, ep, idx, keepalive_secs, decoy, decoy_label).await
+            attempt_handshake(id_clone, ep, idx, keepalive_secs, ep_decoy, ep_label, race_timeout).await
         });
     }
     while let Some(res) = set.join_next().await {
@@ -440,12 +461,24 @@ pub async fn run_udp_session_with_ready(
             group
         );
 
-        let winner = race_wave(&identity, &group, idx_counter, keepalive_secs, decoy, decoy_label).await;
+        let race_timeout = if wave < 2 { RACE_TIMEOUT_FAST } else { RACE_TIMEOUT_SLOW };
+        let mix_auto_wave0 = obfs == ObfsMode::Auto && wave == 0;
+        let winner = race_wave(
+            &identity,
+            &group,
+            idx_counter,
+            keepalive_secs,
+            decoy,
+            decoy_label,
+            race_timeout,
+            mix_auto_wave0,
+        )
+        .await;
         idx_counter = idx_counter.wrapping_add(16);
 
         let Some(winner) = winner else {
             wave = wave.wrapping_add(1);
-            tokio::time::sleep(Duration::from_millis(random_jitter_ms(120, 320))).await;
+            tokio::time::sleep(Duration::from_millis(random_jitter_ms(40, 100))).await;
             continue;
         };
 
@@ -702,9 +735,9 @@ mod tests {
         assert_eq!(decoy_for_wave(ObfsMode::Stun, 0).0, Some(DecoyKind::StunLike));
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 0).0, Some(DecoyKind::Random));
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 1).0, Some(DecoyKind::StunLike));
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 2).0, Some(DecoyKind::QuicInitialLike));
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 3).0, None);
-        assert_eq!(decoy_for_wave(ObfsMode::Auto, 4).0, Some(DecoyKind::QuicLike));
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 2).0, None);
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 3).0, Some(DecoyKind::QuicLike));
+        assert_eq!(decoy_for_wave(ObfsMode::Auto, 4).0, Some(DecoyKind::QuicInitialLike));
         assert_eq!(decoy_for_wave(ObfsMode::Auto, 5).0, Some(DecoyKind::DtlsLike));
     }
 

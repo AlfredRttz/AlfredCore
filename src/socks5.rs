@@ -39,9 +39,22 @@ pub enum UpstreamMode {
 /// Run the async mixed SOCKS5 + HTTP proxy server (`NO_AUTH`, SOCKS5 `CONNECT` + `UDP ASSOCIATE`,
 /// plus HTTP `CONNECT` / plain HTTP forward proxy auto-detected on the same port).
 pub async fn serve(bind_addr: &str, mode: UpstreamMode) -> Result<()> {
+    serve_with_ready(bind_addr, mode, None).await
+}
+
+/// Same as `serve`, notifying `ready_tx` immediately after `TcpListener::bind` succeeds
+/// (used so chained Psiphon never dials an unbound local upstream port during reconnects).
+pub async fn serve_with_ready(
+    bind_addr: &str,
+    mode: UpstreamMode,
+    ready_tx: Option<oneshot::Sender<()>>,
+) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("failed to bind SOCKS5/HTTP listener on {bind_addr}"))?;
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(());
+    }
     let label = match &mode {
         UpstreamMode::WireGuard { has_ipv6: true, .. } => "WireGuard/smoltcp (dual-stack TCP+UDP)",
         UpstreamMode::WireGuard { has_ipv6: false, .. } => "WireGuard/smoltcp (IPv4 TCP+UDP)",

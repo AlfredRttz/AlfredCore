@@ -4,10 +4,123 @@ use serde_json::json;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::{Child, Command};
 
+const PSIPHON_PID_FILE: &str = "psiphon.pid";
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+extern "C" {
+    fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    fn getppid() -> i32;
+}
+
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const PR_SET_PDEATHSIG: i32 = 1;
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Terminate any orphaned Psiphon child previously recorded in `work_dir/psiphon.pid`
+/// (verifying `/proc/<pid>/cmdline` on Linux/Android so unrelated PIDs are never touched).
+pub fn cleanup_stale_psiphon(work_dir: &Path) {
+    let pid_path = work_dir.join(PSIPHON_PID_FILE);
+    let Ok(raw) = std::fs::read_to_string(&pid_path) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&pid_path);
+    let Ok(pid) = raw.trim().parse::<i32>() else {
+        return;
+    };
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let cmdline_path = format!("/proc/{pid}/cmdline");
+        let Ok(cmd) = std::fs::read_to_string(&cmdline_path) else {
+            return;
+        };
+        if !cmd.to_ascii_lowercase().contains("psiphon") {
+            return;
+        }
+        eprintln!("[alfredcore/psiphon] reaping stale psiphon pid={pid}");
+        unsafe {
+            let _ = kill(pid, SIGTERM);
+        }
+        for _ in 0..20 {
+            if !Path::new(&cmdline_path).exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unsafe {
+            let _ = kill(pid, SIGKILL);
+        }
+        for _ in 0..10 {
+            if !Path::new(&cmdline_path).exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = pid;
+    }
+}
+
+/// Remove `work_dir/psiphon.pid` if it still points to `expected_pid`.
+pub fn clear_psiphon_pid(work_dir: &Path, expected_pid: Option<u32>) {
+    let pid_path = work_dir.join(PSIPHON_PID_FILE);
+    if let Some(pid) = expected_pid {
+        if let Ok(raw) = std::fs::read_to_string(&pid_path) {
+            if raw.trim().parse::<u32>().ok() == Some(pid) {
+                let _ = std::fs::remove_file(&pid_path);
+            }
+        }
+    }
+}
+
+/// Gracefully stop a running Psiphon child (`SIGTERM` -> wait up to `1200ms` so it frees its
+/// listening port and unlocks its BoltDB datastore -> `SIGKILL` fallback).
+pub async fn graceful_stop_child(child: &mut Child, work_dir: &Path) {
+    let pid = child.id();
+    #[cfg(unix)]
+    if let Some(p) = pid {
+        unsafe {
+            let _ = kill(p as i32, SIGTERM);
+        }
+        if tokio::time::timeout(Duration::from_millis(1200), child.wait())
+            .await
+            .is_ok()
+        {
+            clear_psiphon_pid(work_dir, pid);
+            return;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+    clear_psiphon_pid(work_dir, pid);
+}
+
 /// Unpack a zlib-compressed Psiphon server list (.dat) into plain server entries (.txt).
-/// Normalizes line endings to LF with a trailing newline so Go scanners always parse every entry.
+/// Normalizes line endings to LF with a trailing newline atomically, and skips rewriting
+/// when `src` already points to an identical normalized `out` file.
 pub fn prepare_server_entries(src: &Path, work_dir: &Path) -> Result<PathBuf> {
     let raw = std::fs::read(src).with_context(|| format!("read {}", src.display()))?;
     let out = work_dir.join("psiphon-servers.txt");
@@ -34,7 +147,13 @@ pub fn prepare_server_entries(src: &Path, work_dir: &Path) -> Result<PathBuf> {
     let mut final_text = String::with_capacity(trimmed.len() + 1);
     final_text.push_str(trimmed);
     final_text.push('\n');
-    std::fs::write(&out, final_text)?;
+
+    let same_content = std::fs::read_to_string(&out)
+        .map(|existing| existing == final_text)
+        .unwrap_or(false);
+    if !same_content {
+        write_file_atomic(&out, final_text.as_bytes())?;
+    }
     eprintln!("[alfredcore/psiphon] prepared {line_count} server entries -> {}", out.display());
     Ok(out)
 }
@@ -88,6 +207,8 @@ fn find_psiphon_bin() -> Result<String> {
 }
 
 /// Spawn `psiphon-tunnel-core` (discovered from `ALFRED_PSIPHON_BIN`, `AETHER_PSIPHON_BIN`, sibling dir, or `PATH`).
+/// Reaps any stale orphaned Psiphon PID first and binds child lifetime to parent via `PR_SET_PDEATHSIG`
+/// on Linux/Android so a killed parent can never leave an orphan locking the port or datastore.
 pub fn spawn_psiphon(
     work_dir: &Path,
     socks_port: u16,
@@ -97,6 +218,7 @@ pub fn spawn_psiphon(
     custom_dns: Option<&str>,
 ) -> Result<Child> {
     let bin = find_psiphon_bin()?;
+    cleanup_stale_psiphon(work_dir);
 
     let state_dir = work_dir.join("psiphon");
     std::fs::create_dir_all(&state_dir)?;
@@ -143,7 +265,7 @@ pub fn spawn_psiphon(
     }
 
     let cfg_path = work_dir.join("psiphon-config.json");
-    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
+    write_file_atomic(&cfg_path, serde_json::to_string_pretty(&cfg)?.as_bytes())?;
 
     let mut cmd = Command::new(&bin);
     cmd.arg("-config")
@@ -159,6 +281,25 @@ pub fn spawn_psiphon(
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
 
+    // Guarantee kernel kills Psiphon immediately if AlfredCore dies abruptly (SIGKILL / OOM / crash).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent_pid = std::process::id() as i32;
+        unsafe {
+            cmd.as_std_mut().pre_exec(move || {
+                prctl(PR_SET_PDEATHSIG, SIGKILL as usize, 0, 0, 0);
+                if getppid() != parent_pid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "parent exited before psiphon exec",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+
     // Ensure Go/Psiphon finds Android Conscrypt root certificates on Android 14+.
     let cert_dirs = ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"]
         .into_iter()
@@ -173,8 +314,13 @@ pub fn spawn_psiphon(
         "[alfredcore/psiphon] launching on 127.0.0.1:{socks_port} (upstream={})",
         upstream_socks.unwrap_or("direct")
     );
-    cmd.spawn()
-        .with_context(|| format!("failed to spawn Psiphon binary: {bin}"))
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn Psiphon binary: {bin}"))?;
+    if let Some(pid) = child.id() {
+        let _ = write_file_atomic(&work_dir.join(PSIPHON_PID_FILE), pid.to_string().as_bytes());
+    }
+    Ok(child)
 }
 
 #[cfg(test)]
@@ -184,7 +330,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn prepare_entries_unpacks_and_appends_newline() {
+    fn prepare_entries_unpacks_and_is_idempotent_in_place() {
         let dir = std::env::temp_dir().join(format!("alfredcore_psiphon_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("in.dat");
@@ -196,6 +342,10 @@ mod tests {
         let out = prepare_server_entries(&src, &dir).unwrap();
         let content = std::fs::read_to_string(&out).unwrap();
         assert_eq!(content, "aaaa\nbbbb\n");
+
+        // Re-running with `src == out` must preserve exact content atomically without truncation.
+        let out2 = prepare_server_entries(&out, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&out2).unwrap(), "aaaa\nbbbb\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
