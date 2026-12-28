@@ -223,11 +223,13 @@ fn spawn_psiphon_supervisor(
             }
         }
 
-        let is_chained = upstream_socks.is_some();
-        let mut backoff_ms: u64 = 400;
+        let _is_chained = upstream_socks.is_some();
+        let mut backoff_ms: u64 = 500;
         let mut stuck_attempts: u32 = 0;
         let mut force_disable_replay = false;
-        let mut prefer_fast_protocols = is_chained;
+        // Always let Psiphon negotiate across all supported protocols (matching v0.9.10 stability);
+        // restricting to TLS-OSSH/OSSH/SSH + short 8s/18s watchdogs caused premature kill loops.
+        let mut prefer_fast_protocols = false;
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -342,20 +344,14 @@ fn spawn_psiphon_supervisor(
                             _ = watchdog.tick() => {
                                 let wg_ok = wg_ready_rx.as_ref().map(|r| *r.borrow()).unwrap_or(true);
                                 if !tunnel_up && wg_ok {
-                                    // Give fast-only (TLS-OSSH/OSSH/SSH) 8s before automatically widening to all protocols.
-                                    let limit = if prefer_fast_protocols {
-                                        Duration::from_secs(8)
-                                    } else if started.elapsed() < Duration::from_secs(30) {
-                                        Duration::from_secs(18)
+                                    // Allow ample time for Psiphon SSH/MEEK/QUIC negotiation on mobile networks.
+                                    let limit = if _is_chained {
+                                        Duration::from_secs(45)
                                     } else {
-                                        Duration::from_secs(20)
+                                        Duration::from_secs(60)
                                     };
                                     if zero_since.is_some_and(|t| t.elapsed() >= limit) {
-                                        restart_reason = if prefer_fast_protocols {
-                                            Some("fast-protocol timeout")
-                                        } else {
-                                            Some("tunnel stuck at count=0")
-                                        };
+                                        restart_reason = Some("tunnel stuck at count=0");
                                         break;
                                     }
                                 }
@@ -379,7 +375,7 @@ fn spawn_psiphon_supervisor(
                                 "[alfredcore/psiphon] watchdog restart ({reason}, attempt={stuck_attempts}); switching to fresh dial"
                             );
                             psiphon::graceful_stop_child(&mut child, &work_dir).await;
-                            if stuck_attempts >= 2 {
+                            if stuck_attempts >= 4 {
                                 psiphon::reset_psiphon_datastore(&work_dir);
                                 stuck_attempts = 0;
                             }

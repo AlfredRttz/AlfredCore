@@ -306,7 +306,7 @@ pub fn spawn_psiphon_tuned(
     }
 
     let is_chained = upstream_socks.is_some();
-    let mut cfg = json!({
+    let cfg = json!({
         "DataRootDirectory": state_dir.to_string_lossy(),
         "LocalSocksProxyPort": socks_port,
         "DNSResolverAlternateServers": dns_list,
@@ -316,22 +316,14 @@ pub fn spawn_psiphon_tuned(
         "ClientPlatform": client_platform(),
         "ClientVersion": "1",
         "EmitDiagnosticNotices": true,
-        // Fast parallel dialing + short retry pauses shave 5-10s off region connections.
-        "ConnectionWorkerPoolSize": if is_chained { 24 } else { 16 },
-        "TunnelPoolSize": 1,
-        "TunnelConnectTimeoutSeconds": if is_chained { 8 } else { 12 },
-        "EstablishTunnelPausePeriodSeconds": 1,
-        // Indistinguishable TLS fingerprints defeat strict mobile DPI.
-        "UseIndistinguishableTLS": true,
         "DisableReplay": force_disable_replay,
     });
+    let mut cfg = cfg;
 
     if let Some(up) = upstream_socks {
         cfg["UpstreamProxyURL"] = json!(up);
     }
     if is_chained && prefer_fast_protocols {
-        // Inside WireGuard/AlfredProto, direct obfuscated SSH protocols connect much faster
-        // and deliver higher speed than MEEK/CDN polling; caller falls back to all protocols if needed.
         cfg["LimitTunnelProtocols"] = json!(["TLS-OSSH", "OSSH", "SSH"]);
     }
     if let Some(r) = region
