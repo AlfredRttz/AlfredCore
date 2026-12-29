@@ -186,6 +186,7 @@ async fn handle_conn(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    alfredcore::sysprofile::raise_fd_limit();
     let args = Args::parse();
     let keys = load_or_create_keys(&args.work_dir)?;
     let static_key = Arc::new(ServerStaticKey::from_base64(&keys.private_key)?);

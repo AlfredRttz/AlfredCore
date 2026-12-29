@@ -1,12 +1,13 @@
-//! WARP-in-WARP (`--wow` / `--gool`): runs a second `boringtun` WireGuard session
-//! over a large `smoltcp` UDP socket inside the outer WARP tunnel.
+//! WARP-in-WARP / Gool (`--wow` / `--gool`): runs an inner `boringtun 0.7` WireGuard session
+//! over a large `smoltcp` UDP socket inside an outer WARP (WireGuard or MASQUE) tunnel.
 //!
-//! Benefits over Psiphon chaining:
-//! - Full speed (no Psiphon SSH/Meek overhead)
-//! - Full native UDP (Telegram calls, WhatsApp, Discord, games, QUIC)
-//! - Zero extra binary size
-//! - Often exits on a non-Iran Cloudflare PoP (though not guaranteed for every IP).
+//! Enhanced with optional IPv6 NAT64 exit-country shifting (`--nat64 auto|NL|GB|FI|US|<prefix/96>`):
+//! - Automatically probes European/US public NAT64 gateways over the outer tunnel's IPv6 interface
+//! - Dials the inner Cloudflare WireGuard hop through the fastest reachable NAT64, moving the exit IP
+//!   out of Iran/local PoPs at full native speed + full UDP with zero Psiphon overhead
+//! - Seamlessly falls back to direct IPv4 inner hops if NAT64 is disabled or unreachable.
 
+use crate::nat64::{self, Nat64Prefix};
 use crate::netstack::TunnelUdpSocket;
 use crate::obfuscate::random_keepalive_secs;
 use crate::warp::WarpIdentity;
@@ -19,22 +20,29 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const MAX_PACKET: usize = 2048;
-const INNER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const INNER_ACTIVE_TX_PROBE_AFTER: Duration = Duration::from_secs(20);
-const INNER_IDLE_PROBE_AFTER: Duration = Duration::from_secs(75);
-const INNER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const INNER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const INNER_ACTIVE_TX_PROBE_AFTER: Duration = Duration::from_secs(14);
+const INNER_IDLE_PROBE_AFTER: Duration = Duration::from_secs(60);
+const INNER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const BATCH_SIZE: usize = 64;
 const WARN_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Diverse Cloudflare WARP endpoints for the inner hop (different from typical outer PoP entry).
+/// Diverse Cloudflare WARP endpoints for the inner hop (proven active ports & prefixes first).
 pub const INNER_ENDPOINTS: &[&str] = &[
-    "162.159.193.1:2408",
-    "162.159.195.1:2408",
-    "188.114.96.1:2408",
+    "162.159.192.2:500",
+    "188.114.96.1:4500",
     "162.159.192.1:2408",
+    "162.159.192.6:2408",
     "188.114.97.1:500",
     "162.159.193.2:4500",
+    "162.159.195.1:2408",
 ];
+
+#[derive(Debug, Clone, Copy)]
+pub struct InnerHopRoute {
+    pub dial: SocketAddr,
+    pub nat64: Option<Nat64Prefix>,
+}
 
 fn parse_inner_endpoints() -> Vec<SocketAddr> {
     INNER_ENDPOINTS
@@ -43,17 +51,87 @@ fn parse_inner_endpoints() -> Vec<SocketAddr> {
         .collect()
 }
 
-/// Bridge an inner WireGuard tunnel over the outer tunnel's `smoltcp` UDP socket.
+/// Build an ordered route plan: pinned/NAT64-embedded IPv6 routes first, then direct IPv4 fallbacks.
+pub fn build_inner_routes(
+    pinned_inner: Option<SocketAddr>,
+    nat64_prefixes: &[Nat64Prefix],
+    allow_direct_fallback: bool,
+) -> Vec<InnerHopRoute> {
+    let mut base_v4: Vec<SocketAddr> = Vec::new();
+    if let Some(p) = pinned_inner {
+        base_v4.push(p);
+    }
+    for ep in parse_inner_endpoints() {
+        if !base_v4.contains(&ep) {
+            base_v4.push(ep);
+        }
+    }
+
+    let mut routes = Vec::new();
+    let v4_edges: Vec<(Ipv4Addr, u16)> = base_v4
+        .iter()
+        .filter_map(|sa| match sa.ip() {
+            IpAddr::V4(v4) => Some((v4, sa.port())),
+            IpAddr::V6(_) => None,
+        })
+        .take(2)
+        .collect();
+    for &(v4, port) in &v4_edges {
+        for &prefix in nat64_prefixes {
+            let v6 = prefix.embed(v4);
+            routes.push(InnerHopRoute {
+                dial: SocketAddr::new(IpAddr::V6(v6), port),
+                nat64: Some(prefix),
+            });
+        }
+    }
+    if routes.is_empty() || allow_direct_fallback {
+        for ep in base_v4 {
+            routes.push(InnerHopRoute {
+                dial: ep,
+                nat64: None,
+            });
+        }
+    }
+    routes
+}
+
+/// Backward-compatible inner WireGuard bridge over outer UDP socket.
 pub async fn run_inner_wg_over_outer_udp(
     inner_id: Arc<WarpIdentity>,
+    outer_udp: TunnelUdpSocket,
+    tx_from_inner_stack: mpsc::Receiver<Vec<u8>>,
+    rx_to_inner_stack: mpsc::Sender<Vec<u8>>,
+    outer_ready: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let routes = build_inner_routes(None, &[], true);
+    run_inner_wg_with_routes(
+        inner_id,
+        routes,
+        outer_udp,
+        tx_from_inner_stack,
+        rx_to_inner_stack,
+        outer_ready,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Full-featured inner WireGuard bridge supporting NAT64 IPv6 routes, readiness watch, and policy rotation.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_inner_wg_with_routes(
+    inner_id: Arc<WarpIdentity>,
+    routes: Vec<InnerHopRoute>,
     mut outer_udp: TunnelUdpSocket,
     mut tx_from_inner_stack: mpsc::Receiver<Vec<u8>>,
     rx_to_inner_stack: mpsc::Sender<Vec<u8>>,
     mut outer_ready: tokio::sync::watch::Receiver<bool>,
+    inner_ready_tx: Option<tokio::sync::watch::Sender<bool>>,
+    mut reconnect_rx: Option<mpsc::Receiver<()>>,
 ) -> Result<()> {
-    let endpoints = parse_inner_endpoints();
-    if endpoints.is_empty() {
-        return Err(anyhow!("no inner WARP endpoints configured"));
+    if routes.is_empty() {
+        return Err(anyhow!("no inner WARP routes configured"));
     }
 
     let mut attempt: usize = 0;
@@ -63,13 +141,13 @@ pub async fn run_inner_wg_over_outer_udp(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        // Wait for the outer WARP handshake to establish so inner handshakes never waste a 5s timeout.
         while !*outer_ready.borrow() {
             if outer_ready.changed().await.is_err() {
-                return Err(anyhow!("outer WARP readiness channel closed"));
+                return Err(anyhow!("outer tunnel readiness channel closed"));
             }
         }
-        let ep = endpoints[attempt % endpoints.len()];
+        let route = routes[attempt % routes.len()];
+        let ep = route.dial;
         let ka = random_keepalive_secs(14, 19);
         let mut tunn = build_tunnel(&inner_id, ka, 1001u32.wrapping_add(attempt as u32))?;
         let mut established = false;
@@ -83,29 +161,51 @@ pub async fn run_inner_wg_over_outer_udp(
 
         if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut dst, false) {
             apply_reserved(pkt, inner_id.reserved);
-            if outer_udp.tx.send((ep.ip(), ep.port(), pkt.to_vec())).await.is_err() {
+            if outer_udp
+                .tx
+                .send((ep.ip(), ep.port(), pkt.to_vec()))
+                .await
+                .is_err()
+            {
                 return Err(anyhow!("outer UDP relay closed"));
             }
             outer_udp.wake.notify_one();
-            eprintln!("[alfredcore/wow] inner handshake sent -> {ep} (via outer WARP)");
+            match route.nat64 {
+                Some(p) => eprintln!(
+                    "[alfredcore/gool] inner handshake sent -> {ep} via NAT64 {p}"
+                ),
+                None => eprintln!(
+                    "[alfredcore/gool] inner handshake sent -> {ep} (direct over outer tunnel)"
+                ),
+            }
         }
 
         let mut rotate = false;
         while !rotate {
             tokio::select! {
+                Some(()) = async {
+                    match reconnect_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    eprintln!("[alfredcore/gool] exit-loc policy triggered inner hop rotation");
+                    rotate = true;
+                }
                 changed = outer_ready.changed() => {
                     if changed.is_err() {
-                        return Err(anyhow!("outer WARP readiness channel closed"));
+                        return Err(anyhow!("outer readiness channel closed"));
                     }
                     if !*outer_ready.borrow() {
-                        // Outer tunnel dropped: pause inner timeout and wait for outer recovery
-                        // instead of spuriously rotating healthy inner endpoints.
+                        if let Some(ref tx) = inner_ready_tx {
+                            let _ = tx.send(false);
+                        }
                         while !*outer_ready.borrow() {
                             if outer_ready.changed().await.is_err() {
-                                return Err(anyhow!("outer WARP readiness channel closed"));
+                                return Err(anyhow!("outer readiness channel closed"));
                             }
                         }
-                        eprintln!("[alfredcore/wow] outer WARP recovered; probing inner -> {ep}");
+                        eprintln!("[alfredcore/gool] outer tunnel recovered; probing inner -> {ep}");
                         if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut dst, true) {
                             apply_reserved(pkt, inner_id.reserved);
                             if outer_udp.tx.try_send((ep.ip(), ep.port(), pkt.to_vec())).is_ok() {
@@ -139,9 +239,7 @@ pub async fn run_inner_wg_over_outer_udp(
                                     }
                                 }
                             }
-                            TunnResult::Err(err) => {
-                                eprintln!("[alfredcore/wow] inner encap error: {err:?}");
-                            }
+                            TunnResult::Err(_) => {}
                             _ => {}
                         }
                         cur = tx_from_inner_stack.try_recv().ok();
@@ -173,8 +271,14 @@ pub async fn run_inner_wg_over_outer_udp(
                                     }
                                     if !established {
                                         established = true;
+                                        if let Some(p) = route.nat64 {
+                                            nat64::remember_working(p);
+                                        }
+                                        if let Some(ref tx) = inner_ready_tx {
+                                            let _ = tx.send(true);
+                                        }
                                         eprintln!(
-                                            "[alfredcore/wow] inner WARP established -> {ep} (inner IP: {})",
+                                            "[alfredcore/gool] inner WARP established -> {ep} (inner IP: {})",
                                             inner_id.ipv4
                                         );
                                     }
@@ -194,7 +298,13 @@ pub async fn run_inner_wg_over_outer_udp(
                                     probe_sent_at = None;
                                     if !established {
                                         established = true;
-                                        eprintln!("[alfredcore/wow] inner WARP active -> {ep}");
+                                        if let Some(p) = route.nat64 {
+                                            nat64::remember_working(p);
+                                        }
+                                        if let Some(ref tx) = inner_ready_tx {
+                                            let _ = tx.send(true);
+                                        }
+                                        eprintln!("[alfredcore/gool] inner WARP active -> {ep}");
                                     }
                                     match rx_to_inner_stack.try_send(ip_pkt.to_vec()) {
                                         Ok(()) => {}
@@ -221,7 +331,7 @@ pub async fn run_inner_wg_over_outer_udp(
                 }
                 _ = timer.tick() => {
                     if !established && started_at.elapsed() >= INNER_HANDSHAKE_TIMEOUT {
-                        eprintln!("[alfredcore/wow] inner handshake timeout on {ep}; rotating");
+                        eprintln!("[alfredcore/gool] inner handshake timeout on {ep}; rotating");
                         rotate = true;
                         continue;
                     }
@@ -230,12 +340,13 @@ pub async fn run_inner_wg_over_outer_udp(
                             if last_rx > sent_at {
                                 probe_sent_at = None;
                             } else if sent_at.elapsed() >= INNER_PROBE_TIMEOUT {
-                                eprintln!("[alfredcore/wow] inner liveness probe timeout on {ep}; rotating");
+                                eprintln!("[alfredcore/gool] inner liveness probe timeout on {ep}; rotating");
                                 rotate = true;
                                 continue;
                             }
                         } else {
-                            let tx_stalled = unanswered_tx_since.is_some_and(|t| t.elapsed() >= INNER_ACTIVE_TX_PROBE_AFTER);
+                            let tx_stalled = unanswered_tx_since
+                                .is_some_and(|t| t.elapsed() >= INNER_ACTIVE_TX_PROBE_AFTER);
                             let need_probe = tx_stalled || last_rx.elapsed() >= INNER_IDLE_PROBE_AFTER;
                             if need_probe {
                                 if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut dst, true) {
@@ -266,7 +377,7 @@ pub async fn run_inner_wg_over_outer_udp(
                         && last_warn.is_none_or(|t| t.elapsed() >= WARN_INTERVAL)
                     {
                         eprintln!(
-                            "[alfredcore/wow] stats warning: outer_drops={outer_drops} inner_drops={inner_drops}"
+                            "[alfredcore/gool] stats warning: outer_drops={outer_drops} inner_drops={inner_drops}"
                         );
                         outer_drops = 0;
                         inner_drops = 0;
@@ -275,8 +386,10 @@ pub async fn run_inner_wg_over_outer_udp(
                 }
             }
         }
+        if let Some(ref tx) = inner_ready_tx {
+            let _ = tx.send(false);
+        }
         if established && started_at.elapsed() >= Duration::from_secs(30) && !stick_once {
-            // Give a long-lived healthy inner endpoint one immediate retry before rotating.
             stick_once = true;
         } else {
             stick_once = false;
@@ -286,7 +399,6 @@ pub async fn run_inner_wg_over_outer_udp(
     }
 }
 
-/// Ensure helper type check compiles cleanly.
 #[allow(dead_code)]
 pub fn default_inner_ip() -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(162, 159, 193, 1))
@@ -301,5 +413,17 @@ mod tests {
         let eps = parse_inner_endpoints();
         assert!(eps.len() >= 4);
         assert!(eps.iter().all(|e| e.port() != 443 && e.port() > 0));
+    }
+
+    #[test]
+    fn nat64_routes_precede_direct_fallbacks() {
+        let routes = build_inner_routes(None, &nat64::PUBLIC_NAT64[..2], true);
+        assert!(routes[0].nat64.is_some());
+        assert!(routes[0].dial.is_ipv6());
+        assert!(routes[1].nat64.is_some());
+        assert!(routes[2].nat64.is_some());
+        assert!(routes[3].nat64.is_some());
+        assert!(routes[4].nat64.is_none());
+        assert!(routes[4].dial.is_ipv4());
     }
 }

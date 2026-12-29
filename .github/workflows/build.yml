@@ -1,4 +1,4 @@
-name: Build AlfredCore (Linux, Windows, Android & Optional macOS)
+name: Build AlfredCore (Android/Termux, Linux, Windows & Optional macOS)
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
       - run: cargo test --locked || cargo test
 
   build-linux:
-    name: Build Linux (x86_64 static musl & aarch64)
+    name: Build Linux (x86_64 static musl & aarch64) + Psiphon Bundles
     runs-on: ubuntu-latest
     needs: test-linux
     steps:
@@ -35,13 +35,27 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
 
       - name: Install Linux cross-build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu
 
-      - name: Build static Linux x86_64 & Linux aarch64 binaries
+      - name: Build official Psiphon ConsoleClient (Linux amd64 & arm64)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Psiphon-Labs/psiphon-tunnel-core.git /tmp/psiphon-src
+          cd /tmp/psiphon-src
+          mkdir -p "$GITHUB_WORKSPACE/pt-linux-x86_64" "$GITHUB_WORKSPACE/pt-linux-aarch64"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -checklinkname=0" -o "$GITHUB_WORKSPACE/pt-linux-x86_64/psiphon-tunnel-core" ./ConsoleClient
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -checklinkname=0" -o "$GITHUB_WORKSPACE/pt-linux-aarch64/psiphon-tunnel-core" ./ConsoleClient
+
+      - name: Build Linux x86_64 static musl & aarch64 binaries + tar.gz bundles
         run: |
           set -euo pipefail
           mkdir -p dist-linux
@@ -53,6 +67,12 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/alfredcore-server dist-linux/alfredcore-server-linux-x86_64
           strip --strip-unneeded dist-linux/alfredcore-linux-x86_64 dist-linux/alfredcore-server-linux-x86_64 || true
 
+          mkdir -p stage-x86_64/pt
+          cp dist-linux/alfredcore-linux-x86_64 stage-x86_64/alfredcore
+          cp dist-linux/alfredcore-server-linux-x86_64 stage-x86_64/alfredcore-server
+          cp pt-linux-x86_64/psiphon-tunnel-core stage-x86_64/pt/psiphon-tunnel-core
+          tar -C stage-x86_64 -czf dist-linux/alfredcore-linux-x86_64.tar.gz alfredcore alfredcore-server pt
+
           export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
           export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
@@ -60,6 +80,12 @@ jobs:
           cp target/aarch64-unknown-linux-gnu/release/alfredcore dist-linux/alfredcore-linux-aarch64
           cp target/aarch64-unknown-linux-gnu/release/alfredcore-server dist-linux/alfredcore-server-linux-aarch64
           aarch64-linux-gnu-strip --strip-unneeded dist-linux/alfredcore-linux-aarch64 dist-linux/alfredcore-server-linux-aarch64 || true
+
+          mkdir -p stage-aarch64/pt
+          cp dist-linux/alfredcore-linux-aarch64 stage-aarch64/alfredcore
+          cp dist-linux/alfredcore-server-linux-aarch64 stage-aarch64/alfredcore-server
+          cp pt-linux-aarch64/psiphon-tunnel-core stage-aarch64/pt/psiphon-tunnel-core
+          tar -C stage-aarch64 -czf dist-linux/alfredcore-linux-aarch64.tar.gz alfredcore alfredcore-server pt
 
           ls -lh dist-linux/
 
@@ -70,23 +96,41 @@ jobs:
           retention-days: 30
 
   build-windows:
-    name: Build Windows (x86_64 static CRT)
+    name: Build Windows (x86_64 static CRT) + Psiphon Bundle
     runs-on: windows-latest
     needs: test-linux
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
 
-      - name: Test & build standalone Windows x86_64 executables
+      - name: Build official Psiphon ConsoleClient (Windows amd64)
+        shell: bash
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Psiphon-Labs/psiphon-tunnel-core.git /tmp/psiphon-src
+          cd /tmp/psiphon-src
+          mkdir -p "$GITHUB_WORKSPACE/pt-windows"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -checklinkname=0" -o "$GITHUB_WORKSPACE/pt-windows/psiphon-tunnel-core.exe" ./ConsoleClient
+
+      - name: Test & build standalone Windows x86_64 executables + zip bundle
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           cargo test --lib
           cargo build --release --bin alfredcore --bin alfredcore-server
-          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows, stage-win\pt | Out-Null
           Copy-Item target/release/alfredcore.exe dist-windows/alfredcore-windows-x86_64.exe
           Copy-Item target/release/alfredcore-server.exe dist-windows/alfredcore-server-windows-x86_64.exe
+          Copy-Item target/release/alfredcore.exe stage-win/alfredcore.exe
+          Copy-Item target/release/alfredcore-server.exe stage-win/alfredcore-server.exe
+          Copy-Item pt-windows/psiphon-tunnel-core.exe stage-win/pt/psiphon-tunnel-core.exe
+          Compress-Archive -Path stage-win/alfredcore.exe,stage-win/alfredcore-server.exe,stage-win/pt -DestinationPath dist-windows/alfredcore-windows-x86_64.zip
           Get-ChildItem dist-windows/
 
       - uses: actions/upload-artifact@v4
@@ -96,7 +140,7 @@ jobs:
           retention-days: 30
 
   build-android:
-    name: Build Android libalfredcore.so (arm64-v8a, armeabi-v7a, x86_64)
+    name: Build Android & Termux (arm64-v8a, armeabi-v7a, x86_64) + PIE Psiphon
     runs-on: ubuntu-latest
     needs: test-linux
     steps:
@@ -105,6 +149,9 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
 
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
@@ -112,7 +159,40 @@ jobs:
         with:
           ndk-version: r27c
 
-      - name: Build release binaries for all 3 Android ABIs
+      - name: Build official Psiphon ConsoleClient as Android PIE (3 ABIs)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          GOTOOLCHAIN: auto
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          git clone --depth 1 https://github.com/Psiphon-Labs/psiphon-tunnel-core.git /tmp/psiphon-src
+          cd /tmp/psiphon-src
+
+          build_psi() {
+            local arch_label="$1" goarch="$2" cc_bin="$3" goarm="${4:-}"
+            local out="$GITHUB_WORKSPACE/pt-android-${arch_label}/psiphon-tunnel-core"
+            mkdir -p "$(dirname "$out")"
+            local extra_ld=""
+            if [ "$goarch" = "arm64" ] || [ "$goarch" = "amd64" ]; then
+              extra_ld="-Wl,-z,max-page-size=16384"
+            fi
+            if [ -n "$goarm" ]; then
+              CGO_ENABLED=1 GOOS=android GOARCH="$goarch" GOARM="$goarm" CC="$TOOLCHAIN/$cc_bin" \
+                go build -buildmode=pie -trimpath -ldflags "-s -w -checklinkname=0" -o "$out" ./ConsoleClient
+            else
+              CGO_ENABLED=1 GOOS=android GOARCH="$goarch" CC="$TOOLCHAIN/$cc_bin" CGO_LDFLAGS="$extra_ld" \
+                go build -buildmode=pie -trimpath -ldflags "-s -w -checklinkname=0" -o "$out" ./ConsoleClient
+            fi
+            etype=$(readelf -h "$out" | awk '/Type:/ {print $2}')
+            echo "[android $arch_label] psiphon-tunnel-core ELF type: $etype"
+            test "$etype" = "DYN"
+          }
+          build_psi arm64 arm64 aarch64-linux-android24-clang
+          build_psi armv7 arm armv7a-linux-androideabi24-clang 7
+          build_psi x86_64 amd64 x86_64-linux-android24-clang
+
+      - name: Build Android libalfredcore.so & Termux .tar.gz bundles (all 3 ABIs)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
@@ -123,10 +203,16 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
-          cargo build --release --bin alfredcore --target aarch64-linux-android
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo build --release --bin alfredcore --target aarch64-linux-android
           cp target/aarch64-linux-android/release/alfredcore dist-android/libalfredcore-arm64-v8a.so
           "$TOOLCHAIN/llvm-strip" --strip-unneeded dist-android/libalfredcore-arm64-v8a.so || true
           cp dist-android/libalfredcore-arm64-v8a.so dist-android/libalfredcore.so
+
+          mkdir -p stage-arm64/pt
+          cp dist-android/libalfredcore-arm64-v8a.so stage-arm64/alfredcore
+          cp pt-android-arm64/psiphon-tunnel-core stage-arm64/pt/psiphon-tunnel-core
+          tar -C stage-arm64 -czf dist-android/alfredcore-android-arm64.tar.gz alfredcore pt
 
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
           export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
@@ -135,12 +221,23 @@ jobs:
           cp target/armv7-linux-androideabi/release/alfredcore dist-android/libalfredcore-armeabi-v7a.so
           "$TOOLCHAIN/llvm-strip" --strip-unneeded dist-android/libalfredcore-armeabi-v7a.so || true
 
+          mkdir -p stage-armv7/pt
+          cp dist-android/libalfredcore-armeabi-v7a.so stage-armv7/alfredcore
+          cp pt-android-armv7/psiphon-tunnel-core stage-armv7/pt/psiphon-tunnel-core
+          tar -C stage-armv7 -czf dist-android/alfredcore-android-armv7.tar.gz alfredcore pt
+
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android24-clang"
           export CC_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android24-clang"
           export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
-          cargo build --release --bin alfredcore --target x86_64-linux-android
+          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo build --release --bin alfredcore --target x86_64-linux-android
           cp target/x86_64-linux-android/release/alfredcore dist-android/libalfredcore-x86_64.so
           "$TOOLCHAIN/llvm-strip" --strip-unneeded dist-android/libalfredcore-x86_64.so || true
+
+          mkdir -p stage-x86_64/pt
+          cp dist-android/libalfredcore-x86_64.so stage-x86_64/alfredcore
+          cp pt-android-x86_64/psiphon-tunnel-core stage-x86_64/pt/psiphon-tunnel-core
+          tar -C stage-x86_64 -czf dist-android/alfredcore-android-x86_64.tar.gz alfredcore pt
 
           ls -lh dist-android/
 
@@ -183,10 +280,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and per-archive .sha256
         run: |
           cd dist
-          sha256sum * | sort -k2 > SHA256SUMS.txt
+          for f in *.tar.gz *.zip; do
+            [ -f "$f" ] && sha256sum "$f" > "${f}.sha256"
+          done
+          sha256sum * | grep -v 'SHA256SUMS.txt' | sort -k2 > SHA256SUMS.txt
           ls -lh
       - uses: actions/upload-artifact@v4
         with:
@@ -201,4 +301,4 @@ jobs:
           TAG="alfredcore-b${GITHUB_RUN_NUMBER}"
           gh release create "$TAG" dist/* \
             --title "AlfredCore v${VER} - Build #${GITHUB_RUN_NUMBER}" \
-            --notes "AlfredCore v${VER}: Android (arm64-v8a / armeabi-v7a / x86_64), Linux (x86_64 static musl / aarch64), Windows (x86_64 standalone static CRT), plus alfredcore-server and SHA256SUMS.txt."
+            --notes "AlfredCore v${VER}: Pure-Rust MASQUE (HTTP/3 QUIC BBR + HTTP/2 TLS 1.3 SNI-Fragment), WireGuard Turbo, Gool/WoW + IPv6 NAT64 exit shifting, MASQUE-in-MASQUE, AlfredProto v2, region-reliable Psiphon + Termux/Android/Linux/Windows bundles with bundled PIE psiphon-tunnel-core and SHA256SUMS.txt."

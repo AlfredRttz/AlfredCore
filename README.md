@@ -1,65 +1,61 @@
-# AlfredCore
+# AlfredCore v1.0.0
 
-Ultra-lightweight **Rust** tunnel core built for **Android (`arm64-v8a`, `armeabi-v7a`, `x86_64`)**, **Linux (`x86_64` static musl, `aarch64`)**, **Windows (`x86_64` standalone static CRT)**, and **macOS**, powering the native `Alfred` outbound inside **ThroneForAndroid** and compatible with desktop proxy clients.
+High-speed, pure-Rust censorship-circumvention tunnel core built for **Android / Termux (`arm64-v8a`, `armeabi-v7a`, `x86_64`)**, **Linux (`x86_64` static musl, `aarch64`)**, **Windows (`x86_64` static CRT)**, and **macOS (`arm64`)**.
 
-## Highlights (`v0.9.9`)
-- **Tiny native footprint:** compiled with `opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"`, and trimmed `tokio` features (zero Go runtime/GC overhead; standalone Linux musl & Windows CRT-static builds need no extra runtime DLLs/glibc).
-- **Mixed SOCKS5 + HTTP Proxy on One Port (`--bind`):** speaks **RFC 1928 SOCKS5 (`CONNECT` + `UDP ASSOCIATE`)** AND **HTTP `CONNECT` / plain HTTP forward proxy** automatically on the same port—works out of the box with Throne, Nekoray/Nekobox, v2rayN, Clash/Mihomo, sing-box, Hiddify, browsers, Windows System Proxy, GNOME/KDE, `curl`, `git`, `pip`, and `npm`. Supports IPv4 loopback (`127.0.0.1`), IPv6 loopback (`[::1]`), and LAN binds (`0.0.0.0` / `[::]`).
-- **Universal Export Flags:** `--export-wg` outputs a ready-to-import WireGuard `.conf` (with `# reserved = [...]`), and `--export-singbox` outputs both a `socks` outbound and a native `wireguard` endpoint snippet for sing-box/Throne/Hiddify.
-- **High-Throughput `smoltcp` Dual-Stack Bridge:** symmetrical `512 KB / 512 KB` TCP buffers with `Nagle` disabled and `2 ms` ACK delay, contiguous zero-rotation TX staging, `256 KB / 1 MB` UDP buffers + RFC 791/8200 fragmentation & reassembly, dynamic `iface.poll_delay()` scheduling (sub-ms RTO accuracy + ultra-low idle CPU/battery), randomized ISNs/ephemeral ports, proper TCP half-close handling, and shared TTL DNS cache with in-flight coalescing + instant `NXDOMAIN`/`SERVFAIL` handling.
-- **Real WireGuard (`boringtun`) + Happy Eyeballs Racing:** concurrent 4-way IPv4/IPv6 UDP racing, cross-platform 2 MB OS `SO_RCVBUF`/`SO_SNDBUF` tuning (Linux, Android, macOS/BSD, Windows) + Windows `SIO_UDP_CONNRESET` suppression, per-OS `ENOBUFS` retry, `unanswered_tx_since` liveness probing (zero spurious post-idle rekeys), and hostname `--peer` resolution.
-- **Anti-DPI Obfuscation (`--obfs`):** 6-profile rotating decoy bursts (`junk`, RFC 5389 `stun`/WebRTC, RFC 9000 `quic-v1-initial` 1200B, `clean`, `quic-decoy`, `dtls-decoy`), Cloudflare WARP 3-byte `reserved` headers, rekey cover packets, and jittered keepalives.
-- **WARP-in-WARP (`--wow`):** double WireGuard tunnel with WireGuard-aligned MTU math, outer-ready watch gating that pauses inner timeouts during outer reconnects, and 1 MB outer UDP mux buffers.
-- **AlfredProto v2 (`--protocol alfred` + `alfredcore-server`):** TLS 1.3-camouflaged Double-DH X25519 PFS TCP tunnel with **16 KB bulk TLS records**, **zero-alloc in-place ratcheting AEAD** (rekey every 1024 frames), adaptive padding + cover frames, handshake/idle timeouts, **post-auth anti-replay cache** (immune to unauthenticated cache-flush DoS), jittered silent active-probe trap, `0600` key permissions, and `--max-conns` DoS protection.
-- **Cross-Platform Psiphon Supervisor:** accurate `ClientPlatform` per OS, auto-discovery (`ALFRED_PSIPHON_BIN`, `AETHER_PSIPHON_BIN`, sibling binary, or `PATH`), zlib unpacking of `psiphon_servers.dat`, and auto-respawn watchdog across all modes (including `--protocol alfred --psiphon`).
+## What's New in v1.0.0
+- **Native Pure-Rust MASQUE (HTTP/3 QUIC + BBR & HTTP/2 TCP TLS 1.3):**
+  - **MASQUE H3 (`--masque` / `--h3`):** `quinn` QUIC v1 with **BBR congestion control**, RFC 9221 Datagrams, RFC 9484 `cf-connect-ip`, 4 MB UDP socket buffers, GSO/GRO batching, and pre-handshake **ICE STUN + QUIC-v2 bait** opener on the exact same 5-tuple. Automatically falls back to MASQUE H2 if UDP/QUIC is blocked!
+  - **MASQUE H2 (`--h2`):** `tokio-rustls` TLS 1.3 mTLS (ECDSA P-256 + SPKI pinning) with automatic **ClientHello SNI Fragmentation** (`--fragment`), 1500 B tunnel MTU, 16–32 MB HTTP/2 flow-control windows, 64 KiB max frame size, and 32 KiB outbound capsule coalescing.
+  - **MASQUE-in-MASQUE (`--mim`):** Double-hop MASQUE across distinct Cloudflare edge subnets with separate device identities.
+- **Supercharged Speed Engine (`opt-level = 3`, `lto = "fat"`, `smoltcp 0.12`, `boringtun 0.7`):**
+  - Adaptive hardware-tier buffer sizing (`--perf-profile auto|low|medium|high`): up to **2 MB RX / 1 MB TX** `smoltcp` TCP windows per stream, `Checksum::Tx` (skipping redundant RX checksums on AEAD-authenticated packets), 512-packet batch ingestion, and 1024-entry shared TTL DNS cache.
+- **Gool / WARP-in-WARP + IPv6 NAT64 Exit Shifting (`--gool` / `--wow`, `--nat64`):**
+  - Routes inner WireGuard through European/US public IPv6 NAT64 gateways (`NL`, `GB`, `FI`, `US`, or custom `/96`) over the outer MASQUE/WARP tunnel for a non-Iran exit at **full native speed + full UDP**.
+- **Exit Location Verification & Enforcement (`--exit-loc`):**
+  - Checks real exit IP/country/colo via Cloudflare trace and rotates automatically if exit drifts (`--exit-loc !IR` or `--exit-loc DE,NL,GB`).
+- **Rock-Solid Psiphon Regions & Termux Stability:**
+  - Built-in official `RemoteServerListURLs` + RSA signature key so ANY `--psiphon-region` (`DE`, `NL`, `GB`, `US`, `JP`, `SG`, `CA`, `FR`, `SE`, etc.) fetches fresh regional servers automatically.
+  - Native `InitialLimitTunnelProtocols` fast-protocol priority (`TLS-OSSH`/`OSSH`/`SSH`/`SHADOWSOCKS-OSSH` -> automatic MEEK widening), TCP-only chained protocols (`DisableTactics: true`), zero `Inproxy` hangs, and automatic replay reset when switching regions.
+  - **Held mixed SOCKS5+HTTP listener** on `--psiphon-bind` (forwarding to Psiphon's ephemeral loopback port -> zero `EADDRINUSE` races across restarts).
+  - **Termux-hardened:** raises `RLIMIT_NOFILE`, ignores `SIGHUP`, bundled `webpki-roots` + direct UDP DNS fallback (works without `/etc/resolv.conf`!), Termux `$PREFIX/etc/tls/cert.pem` CA detection for Psiphon, and resilient multi-route WARP API (`api.devices.cloudflare.com` -> `api.cloudflareclient.com` -> direct Cloudflare edges with SNI fragmentation).
 
-## Usage
-
-### Linux / Android
+## Termux Quick Install
 ```bash
-# Run mixed SOCKS5 + HTTP proxy over WARP (TCP + UDP)
-./alfredcore-linux-x86_64 --bind 127.0.0.1:10808 --work-dir ~/.alfredcore --protocol auto --scan turbo --obfs auto
-
-# Export standard WireGuard config or sing-box/Throne JSON
-./alfredcore-linux-x86_64 --work-dir ~/.alfredcore --export-wg > warp.conf
-./alfredcore-linux-x86_64 --work-dir ~/.alfredcore --export-singbox
-
-# Run WARP-in-WARP (double WireGuard)
-./alfredcore-linux-x86_64 --bind 127.0.0.1:10808 --work-dir ~/.alfredcore --wow
-
-# Scan fastest verified WARP UDP endpoint
-./alfredcore-linux-x86_64 --work-dir ~/.alfredcore --scan turbo --scan-only
+# If repo is private, export GITHUB_TOKEN=ghp_... first
+bash install-termux.sh install
 ```
 
-### Windows (PowerShell)
-```powershell
-# Standalone .exe (no Visual C++ Redistributable required)
-.\alfredcore-windows-x86_64.exe --bind 127.0.0.1:10808 --work-dir "$env:LOCALAPPDATA\AlfredCore" --protocol auto --scan turbo --obfs auto
-
-# Export WireGuard Desktop .conf or sing-box/v2rayN/Throne JSON
-.\alfredcore-windows-x86_64.exe --work-dir "$env:LOCALAPPDATA\AlfredCore" --export-wg > warp.conf
-```
-
-### Connecting Any Desktop Client
-- **Throne / Nekoray / Nekobox / v2rayN / Hiddify:** add a local `SOCKS5` (or `HTTP`) outbound pointing to `127.0.0.1:10808` (supports TCP + UDP via SOCKS5), or paste the `native_wireguard_endpoint` from `--export-singbox`.
-- **Windows / Linux System Proxy & CLI tools:** set `HTTP_PROXY=http://127.0.0.1:10808` and `HTTPS_PROXY=http://127.0.0.1:10808` (or `ALL_PROXY=socks5h://127.0.0.1:10808`).
-- **WireGuard / AmneziaWG Desktop:** import `warp.conf` generated by `--export-wg`.
-
-### AlfredProto v2 Server (VPS)
+## Usage Examples
 ```bash
-# Start server on VPS (prints --server-pubkey on startup; stores 0600 key in work-dir)
-./alfredcore-server-linux-x86_64 --listen 0.0.0.0:8443 --work-dir /etc/alfredcore --max-conns 1024
+# 1. Default: MASQUE H3 (QUIC BBR) with automatic MASQUE H2 fallback
+alfredcore --bind 127.0.0.1:10808 --stats
 
-# Connect from any client (supports IPv4, IPv6, or hostname)
-./alfredcore --bind 127.0.0.1:10808 --protocol alfred --peer vpn.example.com:8443 --server-pubkey <BASE64_KEY>
-```
+# 2. MASQUE over HTTP/2 TCP TLS 1.3 + ClientHello SNI fragmentation (for UDP-blocked networks)
+alfredcore --h2 --fragment --bind 127.0.0.1:10808
 
-### Psiphon Chaining
-```bash
-ALFRED_PSIPHON_BIN=./libpsiphon-tunnel-core.so \
-  ./alfredcore --bind 127.0.0.1:10809 --psiphon --psiphon-bind 127.0.0.1:10808 \
-  --psiphon-region DE --psiphon-server-entries ./psiphon_servers.dat
+# 3. Gool (WG-in-MASQUE) + European/US IPv6 NAT64 exit (fast + full UDP + non-Iran exit!)
+alfredcore --gool --nat64 NL,GB --exit-loc !IR --bind 127.0.0.1:10808
+
+# 4. MASQUE-in-MASQUE double hop
+alfredcore --mim --exit-loc !IR --bind 127.0.0.1:10808
+
+# 5. WireGuard Turbo + Psiphon in a specific country (DE / NL / GB / US / JP / SG)
+alfredcore --wg --bind 127.0.0.1:10809 --psiphon --psiphon-bind 127.0.0.1:10808 --psiphon-region DE
+
+# 6. MASQUE + Psiphon Germany (when WireGuard UDP is blocked)
+alfredcore --h2 --fragment --bind 127.0.0.1:10809 --psiphon --psiphon-bind 127.0.0.1:10808 --psiphon-region DE
+
+# 7. Reverse Psiphon -> MASQUE H2 (when Cloudflare itself is blocked directly)
+alfredcore --psiphon-reverse --psiphon-region DE --bind 127.0.0.1:10808
+
+# 8. Scan fastest verified gateway (MASQUE or WireGuard)
+alfredcore --masque --scan-only
+alfredcore --wg --scan-only
+
+# 9. Export standard WireGuard .conf or sing-box/Throne JSON
+alfredcore --export-wg > warp.conf
+alfredcore --export-singbox
 ```
 
 ## License
-MIT
+MIT (bundled `psiphon-tunnel-core` console transport in release archives is built unmodified from official `Psiphon-Labs/psiphon-tunnel-core` under GPL-3.0).

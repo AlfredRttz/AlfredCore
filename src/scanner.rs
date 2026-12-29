@@ -1,3 +1,9 @@
+use crate::masque::build_masque_candidates;
+use crate::masque_h2::probe_h2_endpoint;
+use crate::masque_h3::probe_h3_endpoint;
+use crate::obfuscate::{ObfsMode, UdpOpener};
+use crate::sysprofile::cap_concurrency;
+use crate::tls_util::{FragmentConfig, UpstreamSocks};
 use crate::warp::WarpIdentity;
 use crate::wg_udp::{apply_reserved, bind_udp_for, build_tunnel, strip_reserved};
 use boringtun::noise::TunnResult;
@@ -47,7 +53,7 @@ pub const FALLBACK_ENDPOINTS: &[&str] = &[
     "188.114.96.7:7559",
 ];
 
-/// Cloudflare WARP IPv6 UDP endpoints (used when `--ip v6` or pinned IPv6 peer).
+/// Cloudflare WARP IPv6 UDP endpoints (used when `--ip v6` or `--ip both`).
 pub const FALLBACK_ENDPOINTS_V6: &[&str] = &[
     "[2606:4700:d0::a29f:c001]:2408",
     "[2606:4700:d0::a29f:c101]:500",
@@ -55,7 +61,6 @@ pub const FALLBACK_ENDPOINTS_V6: &[&str] = &[
     "[2606:4700:d0::a29f:c301]:2408",
 ];
 
-/// Return parsed IPv6 fallback WARP UDP endpoints.
 pub fn fallback_endpoints_v6() -> Vec<SocketAddr> {
     FALLBACK_ENDPOINTS_V6
         .iter()
@@ -70,7 +75,6 @@ pub struct ScanResult {
     pub verified: bool,
 }
 
-/// Return parsed fallback WARP UDP endpoints.
 pub fn fallback_endpoints() -> Vec<SocketAddr> {
     FALLBACK_ENDPOINTS
         .iter()
@@ -78,16 +82,26 @@ pub fn fallback_endpoints() -> Vec<SocketAddr> {
         .collect()
 }
 
-/// Build a deduplicated list of candidate UDP endpoints, starting with `preferred` (if any) and known defaults.
 pub fn build_candidates(mode: &str, preferred: Option<SocketAddr>) -> Vec<SocketAddr> {
     build_candidates_for_ip(mode, "v4", preferred)
 }
 
-/// Build candidates honoring the requested IP family (`v4`, `v6`, or `both`).
-pub fn build_candidates_for_ip(mode: &str, ip_pref: &str, preferred: Option<SocketAddr>) -> Vec<SocketAddr> {
-    let is_turbo = mode.eq_ignore_ascii_case("turbo");
-    let hosts_per_prefix: usize = if is_turbo { 5 } else { 12 };
-    let ports: &[u16] = if is_turbo { &WARP_PORTS[..12] } else { WARP_PORTS };
+pub fn build_candidates_for_ip(
+    mode: &str,
+    ip_pref: &str,
+    preferred: Option<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let hosts_per_prefix: usize = match mode.trim().to_ascii_lowercase().as_str() {
+        "thorough" => 20,
+        "balanced" | "ironclad" => 10,
+        "verified" => 6,
+        _ => 5, // turbo
+    };
+    let ports: &[u16] = if mode.eq_ignore_ascii_case("turbo") {
+        &WARP_PORTS[..12]
+    } else {
+        WARP_PORTS
+    };
     let v6_only = ip_pref.eq_ignore_ascii_case("v6");
     let include_v6 = v6_only || ip_pref.eq_ignore_ascii_case("both");
 
@@ -108,8 +122,6 @@ pub fn build_candidates_for_ip(mode: &str, ip_pref: &str, preferred: Option<Sock
         if !out.contains(&fb) {
             out.push(fb);
         }
-        // In dual-stack (`--ip both`), mix IPv6 WARP endpoints into early racing waves so
-        // IPv6-capable mobile carriers bypass IPv4-only WireGuard blocks immediately.
         if include_v6 && !v6_only && idx == 3 {
             for v6 in fallback_endpoints_v6() {
                 if !out.contains(&v6) {
@@ -134,9 +146,6 @@ pub fn build_candidates_for_ip(mode: &str, ip_pref: &str, preferred: Option<Sock
     out
 }
 
-/// Probe candidate UDP endpoints concurrently using **real** `boringtun` WireGuard handshake
-/// initiation packets (with Cloudflare `reserved` header bytes) when `identity` is provided.
-/// In `turbo` mode, returns early once 3 verified low-latency endpoints respond.
 pub async fn scan_endpoints(
     mode: &str,
     timeout: Duration,
@@ -147,7 +156,7 @@ pub async fn scan_endpoints(
     scan_endpoints_for_ip(mode, "v4", timeout, max_results, identity, preferred).await
 }
 
-/// IP-family-aware variant of `scan_endpoints` supporting `v4`, `v6`, or `both`.
+/// Probe WireGuard UDP endpoints concurrently using real `boringtun 0.7` handshake initiations.
 pub async fn scan_endpoints_for_ip(
     mode: &str,
     ip_pref: &str,
@@ -161,7 +170,7 @@ pub async fn scan_endpoints_for_ip(
 
     if let Some(id) = identity {
         let candidates = build_candidates_for_ip(mode, ip_pref, preferred);
-        let concurrency = if is_turbo { 32 } else { 24 };
+        let concurrency = cap_concurrency(if is_turbo { 32 } else { 20 });
         let sem = Arc::new(Semaphore::new(concurrency));
         let mut set = JoinSet::new();
 
@@ -205,12 +214,10 @@ pub async fn scan_endpoints_for_ip(
             });
         }
 
-        // Fast early return: abort as soon as 3 endpoints verify, OR within 220ms of the
-        // first verified hit so we pick the lowest-RTT endpoint without waiting on dead ones.
         let grace_after_first = if is_turbo {
-            Duration::from_millis(220)
+            Duration::from_millis(240)
         } else {
-            Duration::from_millis(450)
+            Duration::from_millis(600)
         };
         let mut first_hit_at: Option<Instant> = None;
         loop {
@@ -246,7 +253,7 @@ pub async fn scan_endpoints_for_ip(
         }
         results.sort_by_key(|r| r.latency_ms);
     } else {
-        eprintln!("[alfredcore/scan] no WARP identity available; returning unverified fallback endpoints");
+        eprintln!("[alfredcore/scan] no WARP identity available; returning fallback endpoints");
     }
 
     if results.is_empty() {
@@ -273,7 +280,118 @@ pub async fn scan_endpoints_for_ip(
     results
 }
 
-/// Build a deduplicated endpoint rotation list starting with `primary`.
+/// Probe Cloudflare MASQUE (HTTP/3 QUIC or HTTP/2 TLS 1.3) gateways concurrently with real
+/// mTLS CONNECT-IP + data-plane DNS verification (`--protocol masque/masque-h2/masque-h3 --scan-only`).
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_masque_endpoints(
+    mode: &str,
+    ip_pref: &str,
+    is_h2: bool,
+    identity: Arc<WarpIdentity>,
+    sni: &str,
+    opener: UdpOpener,
+    obfs: ObfsMode,
+    fragment: FragmentConfig,
+    upstream: Option<UpstreamSocks>,
+    insecure: bool,
+    data_check: bool,
+    preferred: Option<SocketAddr>,
+    max_results: usize,
+) -> Vec<ScanResult> {
+    let candidates = build_masque_candidates(mode, ip_pref, is_h2, preferred, None);
+    let is_turbo = mode.eq_ignore_ascii_case("turbo");
+    let concurrency = cap_concurrency(if is_turbo { 12 } else { 8 });
+    let per_probe_timeout = if is_h2 {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(3200)
+    };
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut set = JoinSet::new();
+
+    for addr in candidates {
+        let permit = Arc::clone(&sem);
+        let id = Arc::clone(&identity);
+        let sni_owned = sni.to_string();
+        let up = upstream.clone();
+        set.spawn(async move {
+            let _p = permit.acquire_owned().await.ok()?;
+            let rtt = if is_h2 {
+                probe_h2_endpoint(
+                    &id,
+                    addr,
+                    &sni_owned,
+                    fragment,
+                    up.as_ref(),
+                    insecure,
+                    data_check,
+                    per_probe_timeout,
+                )
+                .await?
+            } else {
+                probe_h3_endpoint(
+                    &id,
+                    addr,
+                    &sni_owned,
+                    opener,
+                    obfs,
+                    insecure,
+                    data_check,
+                    per_probe_timeout,
+                )
+                .await?
+            };
+            Some(ScanResult {
+                addr,
+                latency_ms: rtt,
+                verified: true,
+            })
+        });
+    }
+
+    let mut results = Vec::new();
+    let grace = if is_turbo {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
+    };
+    let mut first_hit: Option<Instant> = None;
+    loop {
+        let next = if let Some(hit) = first_hit {
+            let rem = grace.saturating_sub(hit.elapsed());
+            if rem.is_zero() {
+                set.abort_all();
+                break;
+            }
+            match tokio::time::timeout(rem, set.join_next()).await {
+                Ok(o) => o,
+                Err(_) => {
+                    set.abort_all();
+                    break;
+                }
+            }
+        } else {
+            set.join_next().await
+        };
+        let Some(res) = next else {
+            break;
+        };
+        if let Ok(Some(item)) = res {
+            results.push(item);
+            if first_hit.is_none() {
+                first_hit = Some(Instant::now());
+            }
+            if is_turbo && results.len() >= 3 {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    results.sort_by_key(|r| r.latency_ms);
+    results.truncate(max_results.max(1));
+    results
+}
+
 pub fn merge_with_fallbacks(primary: SocketAddr, scanned: &[ScanResult]) -> Vec<SocketAddr> {
     let mut out = vec![primary];
     for r in scanned {

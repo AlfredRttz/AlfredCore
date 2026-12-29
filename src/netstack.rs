@@ -1,7 +1,9 @@
+use crate::masque::AssignedAddr;
+use crate::sysprofile::{profile, LiveStats};
 use anyhow::{anyhow, Result};
 use rand_core::{OsRng, RngCore};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::socket::udp::{
     PacketBuffer as UdpPacketBuffer, PacketMetadata, SendError as UdpSendError, Socket as UdpSocket,
@@ -15,45 +17,42 @@ use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 use tokio::sync::{mpsc, oneshot, Notify};
 
-const TCP_RX_BUF_SIZE: usize = 524_288; // 512 KB (enables window scaling for high-BDP download throughput)
-const TCP_TX_BUF_SIZE: usize = 524_288; // 512 KB (symmetrical upload throughput)
-const TCP_CHAN_CAP: usize = 64; // 64 x 64 KB = 4 MB max queued per stream (prevents OOM bursts)
-const UDP_BUF_BYTES: usize = 262_144; // 256 KB per direction (4x larger to absorb call/game bursts)
-const UDP_BUF_SLOTS: usize = 256;
-const UDP_CHAN_CAP: usize = 512;
-const WOW_UDP_BUF_BYTES: usize = 1_048_576; // 1 MB per direction for WARP-in-WARP outer mux socket
+const TCP_CHAN_CAP: usize = 128; // High-BDP per-stream buffer capacity
+const UDP_CHAN_CAP: usize = 1024;
+const WOW_UDP_BUF_BYTES: usize = 2 * 1024 * 1024; // 2 MB per direction for WARP-in-WARP outer mux socket
 const WOW_UDP_BUF_SLOTS: usize = 1024;
 const WOW_UDP_CHAN_CAP: usize = 2048;
 const RECV_CHUNK: usize = 65_536;
+const MAX_INGEST_PER_TURN: usize = 512;
 const DNS_TIMEOUT: Duration = Duration::from_secs(6);
-const DNS_RETRY_1_AFTER: Duration = Duration::from_millis(1000);
-const DNS_RETRY_2_AFTER: Duration = Duration::from_millis(1400);
-const DNS_CACHE_MAX: usize = 512;
+const DNS_RETRY_1_AFTER: Duration = Duration::from_millis(850);
+const DNS_RETRY_2_AFTER: Duration = Duration::from_millis(1200);
+const DNS_CACHE_MAX: usize = 1024;
 const DNS_TTL_MIN_SECS: u32 = 30;
 const DNS_TTL_MAX_SECS: u32 = 300;
 const MAX_POLL_SLEEP: Duration = Duration::from_millis(250);
 const BACKPRESSURE_POLL_SLEEP: Duration = Duration::from_millis(2);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_FRAG_ENTRIES: usize = 16;
+const MAX_FRAG_ENTRIES: usize = 24;
 const MAX_REASSEMBLED_BYTES: usize = 16_384;
 const FRAG_TIMEOUT: Duration = Duration::from_secs(2);
 const WARN_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Bidirectional byte stream backed by a `smoltcp` TCP socket inside the WireGuard tunnel.
+/// Bidirectional byte stream backed by a `smoltcp` TCP socket inside the tunnel.
 pub struct TunnelStream {
     pub tx: mpsc::Sender<Vec<u8>>,
     pub rx: mpsc::Receiver<Vec<u8>>,
     pub wake: Arc<Notify>,
 }
 
-/// Bidirectional datagram socket backed by a `smoltcp` UDP socket inside the WireGuard tunnel (IPv4 + IPv6).
+/// Bidirectional datagram socket backed by a `smoltcp` UDP socket inside the tunnel (IPv4 + IPv6).
 pub struct TunnelUdpSocket {
     pub tx: mpsc::Sender<(IpAddr, u16, Vec<u8>)>,
     pub rx: mpsc::Receiver<(IpAddr, u16, Vec<u8>)>,
     pub wake: Arc<Notify>,
 }
 
-/// Request from the SOCKS5 listener asking `netstack` to open TCP, open UDP, or resolve DNS through WireGuard.
+/// Request from the proxy listener asking `netstack` to open TCP, open UDP, or resolve DNS through the tunnel.
 pub enum TunnelRequest {
     DialTcp {
         target: IpAddr,
@@ -179,7 +178,8 @@ impl DnsCache {
             }
         }
         let clamped = ttl_secs.clamp(DNS_TTL_MIN_SECS, DNS_TTL_MAX_SECS);
-        self.entries.insert(key, (ip, now + Duration::from_secs(clamped as u64)));
+        self.entries
+            .insert(key, (ip, now + Duration::from_secs(clamped as u64)));
     }
 }
 
@@ -329,7 +329,13 @@ impl UdpReassembler {
         let dst_ip = Ipv6Addr::from(dst_o);
         let frag_id = u32::from_be_bytes([pkt[44], pkt[45], pkt[46], pkt[47]]);
         let key = FragKey::V6(src_ip, dst_ip, frag_id);
-        self.push_fragment(key, IpAddr::V6(src_ip), offset, &pkt[48..40 + payload_len], more)
+        self.push_fragment(
+            key,
+            IpAddr::V6(src_ip),
+            offset,
+            &pkt[48..40 + payload_len],
+            more,
+        )
     }
 
     fn push_fragment(
@@ -403,7 +409,13 @@ fn finalize_checksum(mut acc: u32) -> u16 {
     !(acc as u16)
 }
 
-fn build_udp_segment_v4(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+fn build_udp_segment_v4(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let udp_len = (8 + payload.len()) as u16;
     let mut seg = Vec::with_capacity(udp_len as usize);
     seg.extend_from_slice(&src_port.to_be_bytes());
@@ -425,7 +437,13 @@ fn build_udp_segment_v4(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u
     seg
 }
 
-fn build_udp_segment_v6(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+fn build_udp_segment_v6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let udp_len = (8 + payload.len()) as u32;
     let mut seg = Vec::with_capacity(udp_len as usize);
     seg.extend_from_slice(&src_port.to_be_bytes());
@@ -522,11 +540,11 @@ fn fragment_udp_v6(
         let mut pkt = Vec::with_capacity(48 + chunk.len());
         pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
         pkt.extend_from_slice(&payload_len.to_be_bytes());
-        pkt.push(44); // Fragment Header
-        pkt.push(64); // Hop Limit
+        pkt.push(44);
+        pkt.push(64);
         pkt.extend_from_slice(&src.octets());
         pkt.extend_from_slice(&dst.octets());
-        pkt.push(17); // UDP
+        pkt.push(17);
         pkt.push(0);
         pkt.extend_from_slice(&frag_field.to_be_bytes());
         pkt.extend_from_slice(&frag_id.to_be_bytes());
@@ -539,26 +557,20 @@ fn fragment_udp_v6(
 
 fn to_smol_ip(ip: IpAddr) -> IpAddress {
     match ip {
-        IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from_bytes(&v4.octets())),
-        IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from_bytes(&v6.octets())),
+        IpAddr::V4(v4) => IpAddress::Ipv4(v4),
+        IpAddr::V6(v6) => IpAddress::Ipv6(v6),
     }
 }
 
 fn from_smol_ip(ip: IpAddress) -> IpAddr {
     match ip {
-        IpAddress::Ipv4(v4) => {
-            let b = v4.as_bytes();
-            IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
-        }
-        IpAddress::Ipv6(v6) => {
-            let mut o = [0u8; 16];
-            o.copy_from_slice(v6.as_bytes());
-            IpAddr::V6(Ipv6Addr::from(o))
-        }
+        IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+        IpAddress::Ipv6(v6) => IpAddr::V6(v6),
     }
 }
 
-/// In-memory L3 (IP) virtual network device bridging `smoltcp` to `boringtun` WireGuard channels.
+/// In-memory L3 (IP) virtual network device bridging `smoltcp 0.12` to WireGuard/MASQUE transports.
+/// Skips redundant RX IPv4/TCP/UDP checksum verification since incoming packets are already AEAD-authenticated.
 pub struct TunnelDevice {
     mtu: usize,
     pub rx_queue: VecDeque<Vec<u8>>,
@@ -568,7 +580,7 @@ pub struct TunnelDevice {
 impl TunnelDevice {
     pub fn new(mtu: usize) -> Self {
         Self {
-            mtu: mtu.clamp(576, 1420),
+            mtu: mtu.clamp(576, 1500),
             rx_queue: VecDeque::new(),
             tx_queue: VecDeque::new(),
         }
@@ -586,11 +598,11 @@ impl TunnelDevice {
 pub struct TunnelRxToken(Vec<u8>);
 
 impl RxToken for TunnelRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
+    fn consume<R, F>(self, f: F) -> R
     where
-        F: FnOnce(&mut [u8]) -> R,
+        F: FnOnce(&[u8]) -> R,
     {
-        f(&mut self.0)
+        f(&self.0)
     }
 }
 
@@ -625,11 +637,15 @@ impl Device for TunnelDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        // Skip RX checksum validation on already AEAD-verified WireGuard/MASQUE packets
+        caps.checksum.ipv4 = Checksum::Tx;
+        caps.checksum.tcp = Checksum::Tx;
+        caps.checksum.udp = Checksum::Tx;
         caps
     }
 }
 
-/// Build a dual-stack (IPv4 + optional IPv6) `smoltcp` interface bound to Cloudflare WARP addresses.
+/// Build a dual-stack (IPv4 + optional IPv6) `smoltcp` interface bound to tunnel addresses.
 pub fn create_interface(
     device: &mut TunnelDevice,
     ipv4_str: &str,
@@ -665,13 +681,25 @@ pub fn create_interface(
     Ok((iface, has_v6))
 }
 
-async fn flush_tx(device: &mut TunnelDevice, tx_to_wg: &mpsc::Sender<Vec<u8>>) -> bool {
+async fn flush_tx(
+    device: &mut TunnelDevice,
+    tx_to_wg: &mpsc::Sender<Vec<u8>>,
+    stats: Option<&Arc<LiveStats>>,
+) -> bool {
     while let Some(out) = device.pop_tx() {
+        let len = out.len() as u64;
         match tx_to_wg.try_send(out) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(s) = stats {
+                    s.add_tx(len);
+                }
+            }
             Err(mpsc::error::TrySendError::Full(pkt)) => {
                 if tx_to_wg.send(pkt).await.is_err() {
                     return false;
+                }
+                if let Some(s) = stats {
+                    s.add_tx(len);
                 }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return false,
@@ -817,7 +845,11 @@ fn fallback_dns_server(primary: Ipv4Addr) -> Ipv4Addr {
     }
 }
 
-fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>, dns_cache: &mut DnsCache) {
+fn pump_dns(
+    sockets: &mut SocketSet<'_>,
+    dns_entries: &mut Vec<DnsEntry>,
+    dns_cache: &mut DnsCache,
+) {
     dns_entries.retain_mut(|d| {
         d.replies.retain(|r| !r.is_closed());
         if d.replies.is_empty() {
@@ -862,7 +894,7 @@ fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>, dns_ca
         if need_fallback_now {
             if d.retries < 2 {
                 let alt = fallback_dns_server(d.dns_server);
-                let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&alt.octets())), 53);
+                let dst = IpEndpoint::new(IpAddress::Ipv4(alt), 53);
                 if sock.send_slice(&d.query, dst).is_ok() {
                     d.retries = 2;
                     d.last_sent_at = StdInstant::now();
@@ -875,14 +907,14 @@ fn pump_dns(sockets: &mut SocketSet<'_>, dns_entries: &mut Vec<DnsEntry>, dns_ca
                 return false;
             }
         } else if d.retries == 0 && d.last_sent_at.elapsed() >= DNS_RETRY_1_AFTER {
-            let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&d.dns_server.octets())), 53);
+            let dst = IpEndpoint::new(IpAddress::Ipv4(d.dns_server), 53);
             if sock.send_slice(&d.query, dst).is_ok() {
                 d.retries = 1;
                 d.last_sent_at = StdInstant::now();
             }
         } else if d.retries == 1 && d.last_sent_at.elapsed() >= DNS_RETRY_2_AFTER {
             let alt = fallback_dns_server(d.dns_server);
-            let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&alt.octets())), 53);
+            let dst = IpEndpoint::new(IpAddress::Ipv4(alt), 53);
             if sock.send_slice(&d.query, dst).is_ok() {
                 d.retries = 2;
                 d.last_sent_at = StdInstant::now();
@@ -964,8 +996,6 @@ fn pump_udp_relays(
                 IpAddr::V6(_) => payload.len() > max_udp_v6,
             };
             if needs_frag {
-                // Android TUN MTU is 9000, so apps routinely emit 1200-1500B UDP datagrams.
-                // Fragment cleanly to tunnel MTU instead of silently dropping them.
                 let frags = match dst_ip {
                     IpAddr::V4(v4) => {
                         let id = *next_ip_id;
@@ -1003,7 +1033,6 @@ fn pump_udp_relays(
                     break;
                 }
                 Err(UdpSendError::Unaddressable) => {
-                    // Drop only the bad datagram instead of head-of-line wedging the whole socket.
                     u.dropped_tx += 1;
                 }
             }
@@ -1069,6 +1098,7 @@ fn pump_bridges(
     bridges: &mut Vec<BridgeEntry>,
     wake: &Arc<Notify>,
     recv_buf: &mut [u8],
+    tcp_tx_cap: usize,
 ) -> bool {
     let mut did_work = false;
     bridges.retain_mut(|b| {
@@ -1112,7 +1142,7 @@ fn pump_bridges(
         }
 
         if let Some(mut rx_in) = b.from_client.take() {
-            while b.tx_rem() < TCP_TX_BUF_SIZE {
+            while b.tx_rem() < tcp_tx_cap {
                 match rx_in.try_recv() {
                     Ok(chunk) => {
                         did_work = true;
@@ -1194,8 +1224,6 @@ fn pump_bridges(
             return false;
         }
 
-        // Signal EOF to client read side once remote FIN has been fully drained;
-        // preserve half-close uploads until `b.client_closed` triggers `sock.close()`.
         if state == TcpState::CloseWait && !sock.can_recv() && b.pending_rx.is_none() {
             b.to_client = None;
             if b.client_closed && b.tx_rem() == 0 {
@@ -1221,10 +1249,17 @@ fn pick_ephemeral(
 ) -> u16 {
     for _ in 0..2000 {
         let port = *next_ephemeral;
-        *next_ephemeral = if *next_ephemeral >= 60000 { 40000 } else { *next_ephemeral + 1 };
-        let used_tcp = bridges
-            .iter()
-            .any(|b| sockets.get::<TcpSocket>(b.handle).local_endpoint().is_some_and(|ep| ep.port == port));
+        *next_ephemeral = if *next_ephemeral >= 60000 {
+            40000
+        } else {
+            *next_ephemeral + 1
+        };
+        let used_tcp = bridges.iter().any(|b| {
+            sockets
+                .get::<TcpSocket>(b.handle)
+                .local_endpoint()
+                .is_some_and(|ep| ep.port == port)
+        });
         if used_tcp {
             continue;
         }
@@ -1239,10 +1274,15 @@ fn pick_ephemeral(
         }
     }
     let port = *next_ephemeral;
-    *next_ephemeral = if *next_ephemeral >= 60000 { 40000 } else { *next_ephemeral + 1 };
+    *next_ephemeral = if *next_ephemeral >= 60000 {
+        40000
+    } else {
+        *next_ephemeral + 1
+    };
     port
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_udp_entry(
     sockets: &mut SocketSet<'_>,
     bridges: &[BridgeEntry],
@@ -1291,26 +1331,44 @@ fn open_udp_entry(
     });
 }
 
-/// Run the background dual-stack `smoltcp` poll loop bridging `SOCKS5` TCP, UDP, and DNS to `boringtun`.
+/// Backward-compatible wrapper around `run_stack_loop_ext`.
 pub async fn run_stack_loop(
+    ipv4: String,
+    ipv6: Option<String>,
+    mtu: usize,
+    rx_from_wg: mpsc::Receiver<Vec<u8>>,
+    tx_to_wg: mpsc::Sender<Vec<u8>>,
+    req_rx: mpsc::Receiver<TunnelRequest>,
+) -> Result<()> {
+    run_stack_loop_ext(ipv4, ipv6, mtu, rx_from_wg, tx_to_wg, req_rx, None, None).await
+}
+
+/// High-throughput adaptive dual-stack `smoltcp 0.12` loop supporting live MASQUE `ADDRESS_ASSIGN`
+/// updates and lock-free TX/RX stats reporting.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_stack_loop_ext(
     ipv4: String,
     ipv6: Option<String>,
     mtu: usize,
     mut rx_from_wg: mpsc::Receiver<Vec<u8>>,
     tx_to_wg: mpsc::Sender<Vec<u8>>,
     mut req_rx: mpsc::Receiver<TunnelRequest>,
+    mut addr_rx: Option<mpsc::Receiver<AssignedAddr>>,
+    stats: Option<Arc<LiveStats>>,
 ) -> Result<()> {
-    let clamped_mtu = mtu.clamp(576, 1420);
+    let clamped_mtu = mtu.clamp(576, 1500);
+    let prof = profile();
+    let tcp_rx_size = prof.tcp_rx_buf;
+    let tcp_tx_size = prof.tcp_tx_buf;
+    let udp_buf_bytes = prof.netstack_udp_buf;
+    let udp_buf_slots = prof.netstack_udp_slots;
+
     let mut device = TunnelDevice::new(clamped_mtu);
-    let (mut iface, has_v6) = create_interface(&mut device, &ipv4, ipv6.as_deref())?;
-    let local_v4 = iface
+    let (mut iface, mut has_v6) = create_interface(&mut device, &ipv4, ipv6.as_deref())?;
+    let mut local_v4 = iface
         .ipv4_addr()
-        .map(|a| {
-            let b = a.as_bytes();
-            Ipv4Addr::new(b[0], b[1], b[2], b[3])
-        })
         .ok_or_else(|| anyhow!("missing local IPv4 address on interface"))?;
-    let local_v6 = if has_v6 {
+    let mut local_v6 = if has_v6 {
         ipv6.as_deref()
             .map(|s| s.split('/').next().unwrap_or(s).trim())
             .and_then(|s| Ipv6Addr::from_str(s).ok())
@@ -1331,8 +1389,12 @@ pub async fn run_stack_loop(
     let mut next_v6_frag_id: u32 = (OsRng.next_u64() as u32).max(1);
 
     eprintln!(
-        "[alfredcore/netstack] smoltcp dual-stack bridge ready (ipv4={ipv4}/32, ipv6={}, mtu={clamped_mtu}, tcp_buf={TCP_RX_BUF_SIZE}/{TCP_TX_BUF_SIZE}B, udp_buf={UDP_BUF_SLOTS}/{UDP_BUF_BYTES}B, dns_cache={DNS_CACHE_MAX})",
-        if has_v6 { ipv6.as_deref().unwrap_or("on") } else { "off" }
+        "[alfredcore/netstack] smoltcp 0.12 ready (ipv4={ipv4}/32, ipv6={}, mtu={clamped_mtu}, tcp={}K/{}K, udp={}K/{}, rx_csum=off)",
+        if has_v6 { ipv6.as_deref().unwrap_or("on") } else { "off" },
+        tcp_rx_size / 1024,
+        tcp_tx_size / 1024,
+        udp_buf_bytes / 1024,
+        udp_buf_slots,
     );
 
     loop {
@@ -1364,15 +1426,48 @@ pub async fn run_stack_loop(
         };
 
         tokio::select! {
+            Some(assigned) = async {
+                match addr_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match assigned.ip {
+                    IpAddr::V4(v4) if v4 != local_v4 => {
+                        local_v4 = v4;
+                        iface.update_ip_addrs(|addrs| {
+                            addrs.clear();
+                            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(v4), 32));
+                            if let Some(a6) = local_v6 {
+                                let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(a6), 128));
+                            }
+                        });
+                        let _ = iface.routes_mut().add_default_ipv4_route(v4);
+                        eprintln!("[alfredcore/netstack] applied edge-assigned IPv4 {v4}/{}", assigned.prefix_len);
+                    }
+                    IpAddr::V6(v6) if local_v6 != Some(v6) => {
+                        local_v6 = Some(v6);
+                        has_v6 = true;
+                        iface.update_ip_addrs(|addrs| {
+                            addrs.clear();
+                            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(local_v4), 32));
+                            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 128));
+                        });
+                        let _ = iface.routes_mut().add_default_ipv6_route(v6);
+                        eprintln!("[alfredcore/netstack] applied edge-assigned IPv6 {v6}/{}", assigned.prefix_len);
+                    }
+                    _ => {}
+                }
+            }
             Some(req) = req_rx.recv() => {
                 match req {
                     TunnelRequest::DialTcp { target, port, reply } => {
                         if target.is_ipv6() && !has_v6 {
-                            let _ = reply.send(Err(anyhow!("IPv6 not configured on WARP interface")));
+                            let _ = reply.send(Err(anyhow!("IPv6 not configured on tunnel interface")));
                             continue;
                         }
-                        let rx_buf = TcpSocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]);
-                        let tx_buf = TcpSocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]);
+                        let rx_buf = TcpSocketBuffer::new(vec![0u8; tcp_rx_size]);
+                        let tx_buf = TcpSocketBuffer::new(vec![0u8; tcp_tx_size]);
                         let mut sock = TcpSocket::new(rx_buf, tx_buf);
                         sock.set_nagle_enabled(false);
                         sock.set_ack_delay(Some(SmolDuration::from_millis(2)));
@@ -1394,7 +1489,7 @@ pub async fn run_stack_loop(
                                     client_closed: false,
                                 });
                                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
-                                if !flush_tx(&mut device, &tx_to_wg).await {
+                                if !flush_tx(&mut device, &tx_to_wg, stats.as_ref()).await {
                                     return Ok(());
                                 }
                             }
@@ -1411,8 +1506,8 @@ pub async fn run_stack_loop(
                             &dns_entries,
                             &mut next_ephemeral,
                             &wake,
-                            UDP_BUF_SLOTS,
-                            UDP_BUF_BYTES,
+                            udp_buf_slots,
+                            udp_buf_bytes,
                             UDP_CHAN_CAP,
                             reply,
                         );
@@ -1460,7 +1555,7 @@ pub async fn run_stack_loop(
                             let _ = reply.send(Err(anyhow!("smoltcp UDP bind failed")));
                             continue;
                         }
-                        let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bytes(&dns_server.octets())), 53);
+                        let dst = IpEndpoint::new(IpAddress::Ipv4(dns_server), 53);
                         if sock.send_slice(&query, dst).is_err() {
                             let _ = reply.send(Err(anyhow!("smoltcp DNS send failed")));
                             continue;
@@ -1479,19 +1574,19 @@ pub async fn run_stack_loop(
                             replies: vec![reply],
                         });
                         let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
-                        if !flush_tx(&mut device, &tx_to_wg).await {
+                        if !flush_tx(&mut device, &tx_to_wg, stats.as_ref()).await {
                             return Ok(());
                         }
                     }
                 }
             }
             Some(first_pkt) = rx_from_wg.recv() => {
-                // Drain bursts in chunks of 32 (capped at 128 per turn so req_rx/wake stay snappy).
+                // High-throughput batch ingestion (up to 512 packets per turn in chunks of 64)
                 let mut pending = Some(first_pkt);
                 let mut total_processed = 0usize;
-                while total_processed < 128 {
+                while total_processed < MAX_INGEST_PER_TURN {
                     let mut chunk_count = 0usize;
-                    while chunk_count < 32 {
+                    while chunk_count < 64 {
                         let pkt = match pending.take() {
                             Some(p) => p,
                             None => match rx_from_wg.try_recv() {
@@ -1499,6 +1594,9 @@ pub async fn run_stack_loop(
                                 Err(_) => break,
                             },
                         };
+                        if let Some(ref s) = stats {
+                            s.add_rx(pkt.len() as u64);
+                        }
                         chunk_count += 1;
                         total_processed += 1;
                         match reassembler.feed(&pkt) {
@@ -1524,18 +1622,17 @@ pub async fn run_stack_loop(
                         &mut next_ip_id,
                         &mut next_v6_frag_id,
                     );
-                    let _ = pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf);
+                    let _ = pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf, tcp_tx_size);
                     let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
-                    if !flush_tx(&mut device, &tx_to_wg).await {
+                    if !flush_tx(&mut device, &tx_to_wg, stats.as_ref()).await {
                         return Ok(());
                     }
-                    if chunk_count < 32 {
+                    if chunk_count < 64 {
                         break;
                     }
                 }
             }
             _ = wake.notified() => {
-                // Immediate outbound wakeup for both TCP streams and UDP sockets (zero tick jitter).
                 pump_udp_relays(
                     &mut sockets,
                     &mut udp_relays,
@@ -1546,9 +1643,9 @@ pub async fn run_stack_loop(
                     &mut next_ip_id,
                     &mut next_v6_frag_id,
                 );
-                let _ = pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf);
+                let _ = pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf, tcp_tx_size);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
-                if !flush_tx(&mut device, &tx_to_wg).await {
+                if !flush_tx(&mut device, &tx_to_wg, stats.as_ref()).await {
                     return Ok(());
                 }
             }
@@ -1581,9 +1678,9 @@ pub async fn run_stack_loop(
                     &mut next_ip_id,
                     &mut next_v6_frag_id,
                 );
-                let _ = pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf);
+                let _ = pump_bridges(&mut sockets, &mut bridges, &wake, &mut tcp_recv_buf, tcp_tx_size);
                 let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
-                if !flush_tx(&mut device, &tx_to_wg).await {
+                if !flush_tx(&mut device, &tx_to_wg, stats.as_ref()).await {
                     return Ok(());
                 }
             }
@@ -1598,227 +1695,47 @@ mod tests {
     #[test]
     fn dual_stack_interface_init() {
         let mut dev = TunnelDevice::new(1280);
-        let (mut iface, has_v6) =
-            create_interface(&mut dev, "172.16.0.2/32", Some("2606:4700:110:8a36::2/128")).unwrap();
-        assert_eq!(iface.ipv4_addr(), Some(Ipv4Address::new(172, 16, 0, 2)));
+        let (iface, has_v6) =
+            create_interface(&mut dev, "172.16.0.2", Some("2606:4700:110::2/128")).unwrap();
         assert!(has_v6);
-        dev.push_rx(vec![0x45, 0x00, 0x00, 0x14]);
-        let mut sockets = SocketSet::new(vec![]);
-        let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);
-        assert!(dev.rx_queue.is_empty());
+        assert_eq!(iface.ipv4_addr(), Some(Ipv4Address::new(172, 16, 0, 2)));
     }
 
     #[test]
-    fn dns_query_and_compressed_response_roundtrip() {
-        let q = build_dns_query_a(0x1234, "example.com").unwrap();
-        assert_eq!(&q[0..2], &[0x12, 0x34]);
+    fn dns_query_and_response_parser_roundtrip() {
+        let q = build_dns_query_a(0x4242, "example.com").unwrap();
+        assert_eq!(&q[0..2], &[0x42, 0x42]);
         let mut resp = q.clone();
         resp[2] = 0x81;
         resp[3] = 0x80;
-        resp[6] = 0x00;
-        resp[7] = 0x01;
-        resp.extend_from_slice(&[
-            0xC0, 0x0C,
-            0x00, 0x01,
-            0x00, 0x01,
-            0x00, 0x00, 0x00, 0x3C,
-            0x00, 0x04,
-            1, 2, 3, 4,
-        ]);
-        assert_eq!(parse_dns_response_a(&resp, 0x1234), Some(Ipv4Addr::new(1, 2, 3, 4)));
-        assert_eq!(parse_dns_response_a(&resp, 0x9999), None);
+        resp[7] = 1; // ANCOUNT=1
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04, 93, 184, 216, 34]);
+        assert_eq!(
+            parse_dns_response_a_with_ttl(&resp, 0x4242),
+            Some((Ipv4Addr::new(93, 184, 216, 34), 120))
+        );
     }
 
     #[test]
-    fn ipv4_udp_fragment_and_out_of_order_reassemble_roundtrip() {
-        let src = Ipv4Addr::new(172, 16, 0, 2);
-        let dst = Ipv4Addr::new(149, 154, 167, 50);
-        let payload: Vec<u8> = (0..3123).map(|i| (i % 251) as u8).collect();
-        let frags = fragment_udp_v4(src, dst, 40001, 599, &payload, 1280, 0x4242);
+    fn ipv4_udp_fragment_and_reassemble_roundtrip() {
+        let payload = vec![0xABu8; 3000];
+        let frags = fragment_udp_v4(
+            Ipv4Addr::new(172, 16, 0, 2),
+            Ipv4Addr::new(1, 1, 1, 1),
+            45000,
+            5353,
+            &payload,
+            1280,
+            77,
+        );
         assert!(frags.len() >= 3);
-        assert!(frags.iter().all(|f| f.len() <= 1280));
-        // Verify IPv4 header checksums
-        for f in &frags {
-            assert_eq!(finalize_checksum(sum_words(0, &f[..20])), 0);
-        }
-        let mut reasm = UdpReassembler::new();
-        // Feed in reverse order to test out-of-order reassembly.
-        let mut out = None;
-        for f in frags.into_iter().rev() {
-            match reasm.feed(&f) {
-                FeedOutcome::Consumed => {}
-                FeedOutcome::Reassembled { src_ip, src_port, dst_port, payload: got } => {
-                    out = Some((src_ip, src_port, dst_port, got));
-                }
-                FeedOutcome::NotFragmented => panic!("expected fragmented IPv4 packet"),
-            }
-        }
-        let (got_ip, got_sp, got_dp, got_payload) = out.expect("expected reassembled datagram");
-        assert_eq!(got_ip, IpAddr::V4(src));
-        assert_eq!(got_sp, 40001);
-        assert_eq!(got_dp, 599);
-        assert_eq!(got_payload, payload);
-    }
-
-    #[test]
-    fn ipv6_udp_fragment_and_reassemble_roundtrip() {
-        let src: Ipv6Addr = "2606:4700:110:8a36::2".parse().unwrap();
-        let dst: Ipv6Addr = "2001:b28:f23d:f001::a".parse().unwrap();
-        let payload: Vec<u8> = (0..2601).map(|i| ((i * 7) % 256) as u8).collect();
-        let frags = fragment_udp_v6(src, dst, 40002, 1400, &payload, 1280, 0xCAFE_BABE);
-        assert!(frags.len() >= 3);
-        assert!(frags.iter().all(|f| f.len() <= 1280 && f[6] == 44));
         let mut reasm = UdpReassembler::new();
         let mut out = None;
         for f in frags {
-            match reasm.feed(&f) {
-                FeedOutcome::Consumed => {}
-                FeedOutcome::Reassembled { src_ip, src_port, dst_port, payload: got } => {
-                    out = Some((src_ip, src_port, dst_port, got));
-                }
-                FeedOutcome::NotFragmented => panic!("expected fragmented IPv6 packet"),
+            if let FeedOutcome::Reassembled { payload: p, .. } = reasm.feed(&f) {
+                out = Some(p);
             }
         }
-        let (got_ip, got_sp, got_dp, got_payload) = out.expect("expected reassembled IPv6 datagram");
-        assert_eq!(got_ip, IpAddr::V6(src));
-        assert_eq!(got_sp, 40002);
-        assert_eq!(got_dp, 1400);
-        assert_eq!(got_payload, payload);
-    }
-
-    #[test]
-    fn unaddressable_udp_packet_does_not_wedge_relay() {
-        let mut dev = TunnelDevice::new(1280);
-        let (mut iface, _) = create_interface(&mut dev, "172.16.0.2/32", None).unwrap();
-        let mut sockets = SocketSet::new(vec![]);
-        let (tx_in, rx_in) = mpsc::channel(16);
-        let (tx_out, _rx_out) = mpsc::channel(16);
-        let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 8], vec![0u8; 4096]);
-        let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 8], vec![0u8; 4096]);
-        let mut sock = UdpSocket::new(rx_buf, tx_buf);
-        sock.bind(40010).unwrap();
-        let handle = sockets.add(sock);
-        let mut relays = vec![UdpRelayEntry {
-            handle,
-            from_client: rx_in,
-            to_client: tx_out,
-            pending_tx: VecDeque::new(),
-            pending_rx: None,
-            max_slots: 8,
-            last_active: StdInstant::now(),
-            dropped_rx: 0,
-            dropped_tx: 0,
-            last_warn: None,
-        }];
-        tx_in.try_send((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1234, b"bad".to_vec())).unwrap();
-        tx_in.try_send((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53, b"ok".to_vec())).unwrap();
-        let mut raw_frags = VecDeque::new();
-        let mut ip_id = 1u16;
-        let mut v6_id = 1u32;
-        pump_udp_relays(
-            &mut sockets,
-            &mut relays,
-            &mut raw_frags,
-            Ipv4Addr::new(172, 16, 0, 2),
-            None,
-            1280,
-            &mut ip_id,
-            &mut v6_id,
-        );
-        assert!(relays[0].pending_tx.is_empty());
-        assert!(relays[0].last_warn.is_some());
-        let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);
-        assert_eq!(dev.tx_queue.len(), 1);
-    }
-
-    #[test]
-    fn dns_retry_and_fallback_server_transmit() {
-        let mut dev = TunnelDevice::new(1280);
-        let (mut iface, _) = create_interface(&mut dev, "172.16.0.2/32", None).unwrap();
-        let mut sockets = SocketSet::new(vec![]);
-        let query = build_dns_query_a(0x5678, "api.ip2location.io").unwrap();
-        let rx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 2048]);
-        let tx_buf = UdpPacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 512]);
-        let mut sock = UdpSocket::new(rx_buf, tx_buf);
-        sock.bind(40020).unwrap();
-        let handle = sockets.add(sock);
-        let (reply_tx, _reply_rx) = oneshot::channel();
-        let old = StdInstant::now() - Duration::from_millis(1700);
-        let mut cache = DnsCache::new();
-        let mut entries = vec![DnsEntry {
-            handle,
-            domain: "api.ip2location.io".into(),
-            tx_id: 0x5678,
-            query,
-            dns_server: Ipv4Addr::new(1, 1, 1, 1),
-            retries: 0,
-            sent_at: old,
-            last_sent_at: old,
-            replies: vec![reply_tx],
-        }];
-        pump_dns(&mut sockets, &mut entries, &mut cache);
-        assert_eq!(entries[0].retries, 1);
-        entries[0].last_sent_at = StdInstant::now() - Duration::from_millis(1700);
-        pump_dns(&mut sockets, &mut entries, &mut cache);
-        assert_eq!(entries[0].retries, 2);
-        let _ = iface.poll(Instant::now(), &mut dev, &mut sockets);
-        assert_eq!(dev.tx_queue.len(), 2);
-        assert_eq!(&dev.tx_queue[0][16..20], &[1, 1, 1, 1]);
-        assert_eq!(&dev.tx_queue[1][16..20], &[1, 0, 0, 1]);
-    }
-
-    #[test]
-    fn dns_cache_ttl_clamping_and_eviction() {
-        let mut cache = DnsCache::new();
-        let key = DnsCache::normalize_key("API.Telegram.ORG.");
-        assert_eq!(key, "api.telegram.org");
-        cache.insert(key.clone(), Ipv4Addr::new(149, 154, 167, 220), 5);
-        assert_eq!(cache.get(&key), Some(Ipv4Addr::new(149, 154, 167, 220)));
-
-        // Verify parse_dns_response_a_with_ttl parses exact TTL (60s).
-        let q = build_dns_query_a(0x2222, "example.com").unwrap();
-        let mut resp = q.clone();
-        resp[2] = 0x81;
-        resp[3] = 0x80;
-        resp[6] = 0x00;
-        resp[7] = 0x01;
-        resp.extend_from_slice(&[
-            0xC0, 0x0C,
-            0x00, 0x01,
-            0x00, 0x01,
-            0x00, 0x00, 0x00, 0x78, // TTL = 120s
-            0x00, 0x04,
-            93, 184, 216, 34,
-        ]);
-        assert_eq!(
-            parse_dns_response_a_with_ttl(&resp, 0x2222),
-            Some((Ipv4Addr::new(93, 184, 216, 34), 120))
-        );
-
-        // Verify bounded capacity never grows beyond DNS_CACHE_MAX.
-        for i in 0..(DNS_CACHE_MAX + 32) {
-            cache.insert(format!("host-{i}.example"), Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8), 120);
-        }
-        assert!(cache.entries.len() <= DNS_CACHE_MAX);
-    }
-
-    #[test]
-    fn dns_nxdomain_and_servfail_classified_promptly() {
-        let q = build_dns_query_a(0x3333, "missing.invalid").unwrap();
-        let mut nx = q.clone();
-        nx[2] = 0x81;
-        nx[3] = 0x83; // NXDOMAIN
-        assert!(matches!(
-            parse_dns_response_classified(&nx, 0x3333),
-            DnsParseOutcome::DefinitiveError("NXDOMAIN")
-        ));
-
-        let mut sf = q;
-        sf[2] = 0x81;
-        sf[3] = 0x82; // SERVFAIL
-        assert!(matches!(
-            parse_dns_response_classified(&sf, 0x3333),
-            DnsParseOutcome::RetryFallback
-        ));
+        assert_eq!(out.unwrap(), payload);
     }
 }

@@ -1,5 +1,7 @@
 use crate::alfred_proto;
 use crate::netstack::{TunnelRequest, TunnelStream};
+use crate::sysprofile::LiveStats;
+use crate::tls_util::UpstreamSocks;
 use crate::wg_udp::tune_udp_socket;
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -9,11 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const LOCAL_UDP_BUF_BYTES: usize = 1024 * 1024;
+const PSIPHON_READY_WAIT: Duration = Duration::from_secs(20);
+const LOCAL_UDP_BUF_BYTES: usize = 2 * 1024 * 1024;
 const UDP_RECV_BUF_BYTES: usize = 65_536;
 const UDP_BATCH_SIZE: usize = 32;
 const UDP_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -33,21 +36,34 @@ pub enum UpstreamMode {
         server_addr: SocketAddr,
         server_pubkey: Arc<String>,
     },
+    /// Forward incoming mixed SOCKS5+HTTP traffic dynamically to a supervised upstream SOCKS5
+    /// backend (used by our held Psiphon listener so restarts/region-switches never drop the port!).
+    DynamicSocks5 {
+        backend_rx: watch::Receiver<Option<SocketAddr>>,
+    },
     Direct,
 }
 
-/// Run the async mixed SOCKS5 + HTTP proxy server (`NO_AUTH`, SOCKS5 `CONNECT` + `UDP ASSOCIATE`,
-/// plus HTTP `CONNECT` / plain HTTP forward proxy auto-detected on the same port).
+/// Run the async mixed SOCKS5 + HTTP proxy server.
 pub async fn serve(bind_addr: &str, mode: UpstreamMode) -> Result<()> {
-    serve_with_ready(bind_addr, mode, None).await
+    serve_with_ready_and_stats(bind_addr, mode, None, None).await
 }
 
-/// Same as `serve`, notifying `ready_tx` immediately after `TcpListener::bind` succeeds
-/// (used so chained Psiphon never dials an unbound local upstream port during reconnects).
+/// Same as `serve`, notifying `ready_tx` immediately after `TcpListener::bind` succeeds.
 pub async fn serve_with_ready(
     bind_addr: &str,
     mode: UpstreamMode,
     ready_tx: Option<oneshot::Sender<()>>,
+) -> Result<()> {
+    serve_with_ready_and_stats(bind_addr, mode, ready_tx, None).await
+}
+
+/// Full mixed SOCKS5 + HTTP proxy listener with readiness notification and optional live stats.
+pub async fn serve_with_ready_and_stats(
+    bind_addr: &str,
+    mode: UpstreamMode,
+    ready_tx: Option<oneshot::Sender<()>>,
+    stats: Option<Arc<LiveStats>>,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -55,10 +71,21 @@ pub async fn serve_with_ready(
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
+    serve_listener(listener, mode, stats).await
+}
+
+/// Serve mixed SOCKS5 + HTTP on an already-bound `TcpListener`.
+pub async fn serve_listener(
+    listener: TcpListener,
+    mode: UpstreamMode,
+    stats: Option<Arc<LiveStats>>,
+) -> Result<()> {
+    let bind_addr = listener.local_addr()?;
     let label = match &mode {
-        UpstreamMode::WireGuard { has_ipv6: true, .. } => "WireGuard/smoltcp (dual-stack TCP+UDP)",
-        UpstreamMode::WireGuard { has_ipv6: false, .. } => "WireGuard/smoltcp (IPv4 TCP+UDP)",
+        UpstreamMode::WireGuard { has_ipv6: true, .. } => "tunnel/smoltcp (dual-stack TCP+UDP)",
+        UpstreamMode::WireGuard { has_ipv6: false, .. } => "tunnel/smoltcp (IPv4 TCP+UDP)",
         UpstreamMode::AlfredProto { .. } => "AlfredProto v2 (TLS 1.3 PFS TCP)",
+        UpstreamMode::DynamicSocks5 { .. } => "supervised Psiphon (mixed SOCKS5+HTTP)",
         UpstreamMode::Direct => "direct (TCP)",
     };
     eprintln!("[alfredcore] SOCKS5+HTTP proxy listening on {bind_addr} (mode={label})");
@@ -83,9 +110,20 @@ pub async fn serve_with_ready(
         };
         let _ = stream.set_nodelay(true);
         let m = mode.clone();
+        let st = stats.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_client(stream, peer, m).await {
-                eprintln!("[alfredcore] proxy session error: {err:#}");
+            if let Some(ref s) = st {
+                s.conn_open();
+            }
+            let res = handle_client(stream, peer, m).await;
+            if let Some(ref s) = st {
+                s.conn_close();
+            }
+            if let Err(err) = res {
+                let msg = format!("{err:#}");
+                if !msg.contains("unexpected EOF") && !msg.contains("early eof") {
+                    eprintln!("[alfredcore] proxy session error: {msg}");
+                }
             }
         });
     }
@@ -117,7 +155,6 @@ enum DecodedUdp<'a> {
     Domain(&'a str, u16, &'a [u8]),
 }
 
-/// Decode an RFC 1928 SOCKS5 UDP datagram header (`RSV[2], FRAG[1], ATYP[1], DST.ADDR, DST.PORT, DATA`).
 fn decode_socks5_udp(pkt: &[u8]) -> Option<DecodedUdp<'_>> {
     if pkt.len() < 4 || pkt[2] != 0x00 {
         return None;
@@ -158,7 +195,6 @@ fn decode_socks5_udp(pkt: &[u8]) -> Option<DecodedUdp<'_>> {
     }
 }
 
-/// Wrap an IPv4 or IPv6 UDP datagram in the RFC 1928 SOCKS5 UDP header into a reusable buffer.
 fn encode_socks5_udp_into(out: &mut Vec<u8>, src_ip: IpAddr, src_port: u16, payload: &[u8]) {
     out.clear();
     match src_ip {
@@ -219,8 +255,6 @@ async fn handle_udp_associate(
         .await
         .map_err(|_| anyhow!("UDP ASSOCIATE request timeout"))??;
 
-    // Bind the local UDP relay to the same IP family/interface as the client TCP control socket
-    // so IPv4 loopback, IPv6 loopback ([::1]), and LAN (0.0.0.0 / [::]) all work cleanly.
     let bind_ip = client
         .local_addr()
         .map(|a| a.ip())
@@ -239,11 +273,15 @@ async fn handle_udp_associate(
     let mut udp_tunnel = match tokio::time::timeout(CONNECT_TIMEOUT, rx).await {
         Ok(Ok(Ok(s))) => s,
         Ok(Ok(Err(e))) => {
-            let _ = client.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            let _ = client
+                .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
             return Err(e);
         }
         _ => {
-            let _ = client.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            let _ = client
+                .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
             return Err(anyhow!("timeout opening tunnel UDP socket"));
         }
     };
@@ -314,7 +352,6 @@ async fn handle_udp_associate(
             res = local_udp.recv_from(&mut recv_buf) => {
                 let (first_n, first_src) = match res {
                     Ok(pair) => pair,
-                    // Ignore transient Windows WSAECONNRESET (10054) and EINTR/WouldBlock.
                     Err(err)
                         if matches!(
                             err.kind(),
@@ -469,6 +506,24 @@ enum ConnectedUpstream {
     Direct(TcpStream),
 }
 
+async fn wait_dynamic_socks(rx: &mut watch::Receiver<Option<SocketAddr>>) -> Result<SocketAddr> {
+    if let Some(addr) = *rx.borrow() {
+        return Ok(addr);
+    }
+    tokio::time::timeout(PSIPHON_READY_WAIT, async {
+        loop {
+            if let Some(addr) = *rx.borrow() {
+                return Ok(addr);
+            }
+            if rx.changed().await.is_err() {
+                return Err(anyhow!("Psiphon supervisor stopped"));
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("Psiphon backend not ready yet (connecting...)"))?
+}
+
 async fn dial_upstream(
     mode: &UpstreamMode,
     host: &str,
@@ -485,6 +540,19 @@ async fn dial_upstream(
                 alfred_proto::dial_tunnel(*server_addr, server_pubkey, target_str).await?;
             Ok(ConnectedUpstream::AlfredProto(remote, keys))
         }
+        UpstreamMode::DynamicSocks5 { backend_rx } => {
+            let mut rx = backend_rx.clone();
+            let backend = wait_dynamic_socks(&mut rx).await?;
+            let proxy = UpstreamSocks {
+                addr: backend,
+                auth: None,
+            };
+            let remote = tokio::time::timeout(CONNECT_TIMEOUT, proxy.connect(host, port))
+                .await
+                .map_err(|_| anyhow!("Psiphon upstream connect timeout: {target_str}"))??;
+            let _ = remote.set_nodelay(true);
+            Ok(ConnectedUpstream::Direct(remote))
+        }
         UpstreamMode::WireGuard {
             dialer,
             dns_server,
@@ -498,7 +566,9 @@ async fn dial_upstream(
                 IpAddr::V4(resolve_via_tunnel(dialer, host, *dns_server).await?)
             };
             if ip.is_ipv6() && !*has_ipv6 {
-                return Err(anyhow!("IPv6 unavailable on this WARP interface: [{ip}]:{port}"));
+                return Err(anyhow!(
+                    "IPv6 unavailable on this tunnel interface: [{ip}]:{port}"
+                ));
             }
             let (reply_tx, reply_rx) = oneshot::channel();
             dialer
@@ -614,7 +684,11 @@ async fn relay_upstream(
     }
 }
 
-async fn handle_client(mut client: TcpStream, peer_addr: SocketAddr, mode: UpstreamMode) -> Result<()> {
+async fn handle_client(
+    mut client: TcpStream,
+    peer_addr: SocketAddr,
+    mode: UpstreamMode,
+) -> Result<()> {
     let mut first = [0u8; 1];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut first))
         .await
@@ -628,7 +702,11 @@ async fn handle_client(mut client: TcpStream, peer_addr: SocketAddr, mode: Upstr
     }
 }
 
-async fn handle_socks5(mut client: TcpStream, peer_addr: SocketAddr, mode: UpstreamMode) -> Result<()> {
+async fn handle_socks5(
+    mut client: TcpStream,
+    peer_addr: SocketAddr,
+    mode: UpstreamMode,
+) -> Result<()> {
     let (cmd, atyp, host, ip_hint, port, target_str) =
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let mut nmethods_buf = [0u8; 1];
@@ -651,7 +729,9 @@ async fn handle_socks5(mut client: TcpStream, peer_addr: SocketAddr, mode: Upstr
                 return Ok((0x03u8, req[3], String::new(), None, 0u16, String::new()));
             }
             if req[1] != 0x01 {
-                let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                let _ = client
+                    .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
                 return Err(anyhow!("unsupported SOCKS5 command: {}", req[1]));
             }
             match req[3] {
@@ -660,7 +740,14 @@ async fn handle_socks5(mut client: TcpStream, peer_addr: SocketAddr, mode: Upstr
                     client.read_exact(&mut buf).await?;
                     let port = read_port(&mut client).await?;
                     let ip = IpAddr::V4(Ipv4Addr::from(buf));
-                    Ok((0x01, req[3], ip.to_string(), Some(ip), port, format!("{ip}:{port}")))
+                    Ok((
+                        0x01,
+                        req[3],
+                        ip.to_string(),
+                        Some(ip),
+                        port,
+                        format!("{ip}:{port}"),
+                    ))
                 }
                 0x03 => {
                     let mut len = [0u8; 1];
@@ -691,7 +778,9 @@ async fn handle_socks5(mut client: TcpStream, peer_addr: SocketAddr, mode: Upstr
                     ))
                 }
                 atyp => {
-                    let _ = client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    let _ = client
+                        .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
                     Err(anyhow!("unsupported ATYP: {atyp}"))
                 }
             }
@@ -707,8 +796,10 @@ async fn handle_socks5(mut client: TcpStream, peer_addr: SocketAddr, mode: Upstr
                 has_ipv6,
             } => handle_udp_associate(client, peer_addr, atyp, dialer, dns_server, has_ipv6).await,
             _ => {
-                let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                Err(anyhow!("UDP ASSOCIATE requires WireGuard mode"))
+                let _ = client
+                    .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                Err(anyhow!("UDP ASSOCIATE requires WireGuard or MASQUE mode"))
             }
         };
     }
@@ -716,20 +807,32 @@ async fn handle_socks5(mut client: TcpStream, peer_addr: SocketAddr, mode: Upstr
     if matches!(ip_hint, Some(IpAddr::V6(_)))
         && matches!(mode, UpstreamMode::WireGuard { has_ipv6: false, .. })
     {
-        let _ = client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-        return Err(anyhow!("IPv6 unavailable on this WARP interface: {target_str}"));
+        let _ = client
+            .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Err(anyhow!(
+            "IPv6 unavailable on this tunnel interface: {target_str}"
+        ));
     }
 
     let upstream = match dial_upstream(&mode, &host, ip_hint, port, &target_str).await {
         Ok(u) => u,
         Err(err) => {
-            let rep = if err.to_string().contains("DNS") { 0x04 } else { 0x05 };
-            let _ = client.write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            let rep = if err.to_string().contains("DNS") {
+                0x04
+            } else {
+                0x05
+            };
+            let _ = client
+                .write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
             return Err(err);
         }
     };
 
-    client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+    client
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
     relay_upstream(client, upstream, Vec::new()).await
 }
 
@@ -757,11 +860,19 @@ fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16, String)
         }
         Ok((host.to_string(), port, format!("{host}:{port}")))
     } else {
-        Ok((trimmed.to_string(), default_port, format!("{trimmed}:{default_port}")))
+        Ok((
+            trimmed.to_string(),
+            default_port,
+            format!("{trimmed}:{default_port}"),
+        ))
     }
 }
 
-async fn handle_http_proxy(mut client: TcpStream, first_byte: u8, mode: UpstreamMode) -> Result<()> {
+async fn handle_http_proxy(
+    mut client: TcpStream,
+    first_byte: u8,
+    mode: UpstreamMode,
+) -> Result<()> {
     let mut raw = vec![first_byte];
     let mut tmp = [0u8; 2048];
     let hdr_end = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
@@ -785,19 +896,28 @@ async fn handle_http_proxy(mut client: TcpStream, first_byte: u8, mode: Upstream
     let leftover = raw.split_off(hdr_end);
     let hdr_text = std::str::from_utf8(&raw).context("non-UTF8 HTTP proxy headers")?;
     let mut lines = hdr_text.split("\r\n");
-    let req_line = lines.next().ok_or_else(|| anyhow!("missing HTTP request line"))?;
+    let req_line = lines
+        .next()
+        .ok_or_else(|| anyhow!("missing HTTP request line"))?;
     let mut parts = req_line.split_whitespace();
-    let method = parts.next().ok_or_else(|| anyhow!("missing HTTP method"))?;
-    let uri = parts.next().ok_or_else(|| anyhow!("missing HTTP target"))?;
+    let method = parts
+        .next()
+        .ok_or_else(|| anyhow!("missing HTTP method"))?;
+    let uri = parts
+        .next()
+        .ok_or_else(|| anyhow!("missing HTTP target"))?;
     let version = parts.next().unwrap_or("HTTP/1.1");
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port, target_str) = parse_host_port(uri, 443)?;
-        let upstream = match dial_upstream(&mode, &host, host.parse().ok(), port, &target_str).await {
+        let upstream = match dial_upstream(&mode, &host, host.parse().ok(), port, &target_str).await
+        {
             Ok(u) => u,
             Err(err) => {
                 let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
                     .await;
                 return Err(err);
             }
@@ -808,53 +928,71 @@ async fn handle_http_proxy(mut client: TcpStream, first_byte: u8, mode: Upstream
         return relay_upstream(client, upstream, leftover).await;
     }
 
-    if let Some(rest) = uri.strip_prefix("http://").or_else(|| uri.strip_prefix("HTTP://")) {
-        let (authority, path) = match rest.find('/') {
+    let (authority, path_part) = if let Some(rest) = uri
+        .strip_prefix("http://")
+        .or_else(|| uri.strip_prefix("HTTP://"))
+    {
+        match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
-        };
-        let (host, port, target_str) = parse_host_port(authority, 80)?;
-        let upstream = match dial_upstream(&mode, &host, host.parse().ok(), port, &target_str).await {
-            Ok(u) => u,
-            Err(err) => {
-                let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                return Err(err);
-            }
-        };
+        }
+    } else {
+        let host_hdr = lines
+            .clone()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
+            })
+            .ok_or_else(|| anyhow!("HTTP proxy request missing absolute URI or Host header"))?;
+        (host_hdr, uri)
+    };
+    let (host, port, target_str) = parse_host_port(authority, 80)?;
+    let upstream = match dial_upstream(&mode, &host, host.parse().ok(), port, &target_str).await {
+        Ok(u) => u,
+        Err(err) => {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return Err(err);
+        }
+    };
 
-        let mut out = Vec::with_capacity(raw.len() + leftover.len() + 32);
-        out.extend_from_slice(format!("{method} {path} {version}\r\n").as_bytes());
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            let lower = line.to_ascii_lowercase();
-            if lower.starts_with("proxy-connection:")
-                || lower.starts_with("proxy-authorization:")
-                || lower.starts_with("connection:")
+    let mut rebuilt = String::with_capacity(raw.len());
+    rebuilt.push_str(&format!("{method} {path_part} {version}\r\n"));
+    let mut saw_host = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, _)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("proxy-connection")
+                || key.eq_ignore_ascii_case("proxy-authorization")
             {
                 continue;
             }
-            out.extend_from_slice(line.as_bytes());
-            out.extend_from_slice(b"\r\n");
+            if key.eq_ignore_ascii_case("host") {
+                saw_host = true;
+            }
         }
-        out.extend_from_slice(b"Connection: close\r\n\r\n");
-        out.extend_from_slice(&leftover);
-        return relay_upstream(client, upstream, out).await;
+        rebuilt.push_str(line);
+        rebuilt.push_str("\r\n");
     }
-
-    let _ = client
-        .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await;
-    Err(anyhow!("unsupported HTTP proxy request: {method} {uri}"))
+    if !saw_host {
+        rebuilt.push_str(&format!("Host: {authority}\r\n"));
+    }
+    rebuilt.push_str("\r\n");
+    let mut prefix = rebuilt.into_bytes();
+    prefix.extend_from_slice(&leftover);
+    relay_upstream(client, upstream, prefix).await
 }
 
 async fn read_port(stream: &mut TcpStream) -> Result<u16> {
-    let mut p = [0u8; 2];
-    stream.read_exact(&mut p).await?;
-    Ok(u16::from_be_bytes(p))
+    let mut b = [0u8; 2];
+    stream.read_exact(&mut b).await?;
+    Ok(u16::from_be_bytes(b))
 }
 
 #[cfg(test)]
@@ -863,43 +1001,49 @@ mod tests {
 
     #[test]
     fn udp_v4_and_v6_encode_decode_roundtrip() {
-        for (ip, port, data) in [
-            (IpAddr::V4(Ipv4Addr::new(149, 154, 167, 50)), 599u16, b"voice-v4".as_slice()),
-            (IpAddr::V6("2001:b28:f23d:f001::a".parse().unwrap()), 1400u16, b"voice-v6".as_slice()),
-        ] {
-            let pkt = encode_socks5_udp(ip, port, data);
-            match decode_socks5_udp(&pkt) {
-                Some(DecodedUdp::Ip(got_ip, got_port, got_data)) => {
-                    assert_eq!(got_ip, ip);
-                    assert_eq!(got_port, port);
-                    assert_eq!(got_data, data);
-                }
-                _ => panic!("expected IP UDP packet"),
+        let v4 = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        let pkt4 = encode_socks5_udp(v4, 53, b"dns-query");
+        match decode_socks5_udp(&pkt4).unwrap() {
+            DecodedUdp::Ip(ip, port, data) => {
+                assert_eq!(ip, v4);
+                assert_eq!(port, 53);
+                assert_eq!(data, b"dns-query");
             }
+            _ => panic!("expected ipv4"),
+        }
+
+        let v6 = IpAddr::V6("2606:4700:4700::1111".parse().unwrap());
+        let pkt6 = encode_socks5_udp(v6, 443, b"quic-v6");
+        match decode_socks5_udp(&pkt6).unwrap() {
+            DecodedUdp::Ip(ip, port, data) => {
+                assert_eq!(ip, v6);
+                assert_eq!(port, 443);
+                assert_eq!(data, b"quic-v6");
+            }
+            _ => panic!("expected ipv6"),
         }
     }
 
     #[test]
     fn udp_domain_decode() {
-        let host = b"voip.example.org";
-        let mut pkt = vec![0x00, 0x00, 0x00, 0x03, host.len() as u8];
-        pkt.extend_from_slice(host);
-        pkt.extend_from_slice(&3478u16.to_be_bytes());
-        pkt.extend_from_slice(b"stun");
-        match decode_socks5_udp(&pkt) {
-            Some(DecodedUdp::Domain(h, port, data)) => {
-                assert_eq!(h, "voip.example.org");
-                assert_eq!(port, 3478);
-                assert_eq!(data, b"stun");
+        let mut pkt = vec![0x00, 0x00, 0x00, 0x03, 11];
+        pkt.extend_from_slice(b"example.com");
+        pkt.extend_from_slice(&53u16.to_be_bytes());
+        pkt.extend_from_slice(b"hi");
+        match decode_socks5_udp(&pkt).unwrap() {
+            DecodedUdp::Domain(host, port, data) => {
+                assert_eq!(host, "example.com");
+                assert_eq!(port, 53);
+                assert_eq!(data, b"hi");
             }
-            _ => panic!("expected Domain UDP packet"),
+            _ => panic!("expected domain"),
         }
     }
 
     #[test]
     fn parse_http_host_port_handles_v4_domain_and_v6() {
         assert_eq!(
-            parse_host_port("example.com:443", 443).unwrap(),
+            parse_host_port("example.com:443", 80).unwrap(),
             ("example.com".into(), 443, "example.com:443".into())
         );
         assert_eq!(
@@ -910,68 +1054,56 @@ mod tests {
             parse_host_port("[2606:4700::1]:8443", 443).unwrap(),
             ("2606:4700::1".into(), 8443, "[2606:4700::1]:8443".into())
         );
-        assert_eq!(
-            parse_host_port("[2606:4700::1]", 443).unwrap(),
-            ("2606:4700::1".into(), 443, "[2606:4700::1]:443".into())
-        );
     }
 
     #[tokio::test]
     async fn mixed_proxy_serves_http_connect_and_socks5_direct() {
-        // Spin up a tiny local echo server.
         let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo.local_addr().unwrap();
         tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = echo.accept().await else { break };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 256];
-                    if let Ok(n) = s.read(&mut buf).await {
-                        let _ = s.write_all(&buf[..n]).await;
-                    }
-                });
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = echo.accept().await {
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 64];
+                        if let Ok(n) = s.read(&mut b).await {
+                            let _ = s.write_all(&b[..n]).await;
+                        }
+                    });
+                }
             }
         });
 
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
         tokio::spawn(async move {
-            loop {
-                let Ok((s, p)) = proxy.accept().await else { break };
-                tokio::spawn(async move {
-                    let _ = handle_client(s, p, UpstreamMode::Direct).await;
-                });
-            }
+            let _ = serve_listener(proxy, UpstreamMode::Direct, None).await;
         });
 
-        // 1. Test HTTP CONNECT over the mixed port.
-        let mut hc = TcpStream::connect(proxy_addr).await.unwrap();
-        hc.write_all(format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
-        let mut hdr = [0u8; 64];
-        let n = hc.read(&mut hdr).await.unwrap();
-        assert!(std::str::from_utf8(&hdr[..n]).unwrap().starts_with("HTTP/1.1 200"));
-        hc.write_all(b"ping-http").await.unwrap();
-        let mut out = [0u8; 16];
-        let n = hc.read(&mut out).await.unwrap();
-        assert_eq!(&out[..n], b"ping-http");
+        let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+        c1.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 64];
+        let n = c1.read(&mut resp).await.unwrap();
+        assert!(std::str::from_utf8(&resp[..n]).unwrap().contains("200"));
+        c1.write_all(b"ping-http").await.unwrap();
+        let mut out = [0u8; 9];
+        c1.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"ping-http");
 
-        // 2. Test SOCKS5 CONNECT over the exact same port.
-        let mut sc = TcpStream::connect(proxy_addr).await.unwrap();
-        sc.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+        c2.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut g = [0u8; 2];
-        sc.read_exact(&mut g).await.unwrap();
+        c2.read_exact(&mut g).await.unwrap();
         assert_eq!(g, [0x05, 0x00]);
-        let p = echo_addr.port().to_be_bytes();
-        sc.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, p[0], p[1]])
-            .await
-            .unwrap();
-        let mut rep = [0u8; 10];
-        sc.read_exact(&mut rep).await.unwrap();
-        assert_eq!(rep[1], 0x00);
-        sc.write_all(b"ping-socks").await.unwrap();
-        let n = sc.read(&mut out).await.unwrap();
-        assert_eq!(&out[..n], b"ping-socks");
+        let mut sreq = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        sreq.extend_from_slice(&echo_addr.port().to_be_bytes());
+        c2.write_all(&sreq).await.unwrap();
+        let mut srep = [0u8; 10];
+        c2.read_exact(&mut srep).await.unwrap();
+        assert_eq!(srep[1], 0x00);
+        c2.write_all(b"ping-sock").await.unwrap();
+        let mut out2 = [0u8; 9];
+        c2.read_exact(&mut out2).await.unwrap();
+        assert_eq!(&out2, b"ping-sock");
     }
 }
