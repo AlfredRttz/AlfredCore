@@ -3,7 +3,7 @@ name = "alfredcore"
 version = "1.0.0"
 edition = "2021"
 description = "High-speed cross-platform Rust censorship-circumvention tunnel core (MASQUE H3/BBR & H2/TLS-fragment, WireGuard/boringtun, Gool/WoW+NAT64, MASQUE-in-MASQUE, AlfredProto v2, smoltcp, mixed SOCKS5/HTTP, Psiphon)"
-license = "MIT"
+license = "GPL-3.0"
 
 [lib]
 name = "alfredcore"
