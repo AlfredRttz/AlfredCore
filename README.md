@@ -58,4 +58,4 @@ alfredcore --export-singbox
 ```
 
 ## License
-MIT (bundled `psiphon-tunnel-core` console transport in release archives is built unmodified from official `Psiphon-Labs/psiphon-tunnel-core` under GPL-3.0).
+GPL-3.0 (bundled `psiphon-tunnel-core` console transport in release archives is built unmodified from official `Psiphon-Labs/psiphon-tunnel-core` under GPL-3.0).
