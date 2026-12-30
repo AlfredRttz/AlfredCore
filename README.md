@@ -1,8 +1,8 @@
-# AlfredCore v1.0.0
+# AlfredCore v0.1.0
 
 High-speed, pure-Rust censorship-circumvention tunnel core built for **Android / Termux (`arm64-v8a`, `armeabi-v7a`, `x86_64`)**, **Linux (`x86_64` static musl, `aarch64`)**, **Windows (`x86_64` static CRT)**, and **macOS (`arm64`)**.
 
-## What's New in v1.0.0
+## What's New in v0.1.0
 - **Native Pure-Rust MASQUE (HTTP/3 QUIC + BBR & HTTP/2 TCP TLS 1.3):**
   - **MASQUE H3 (`--masque` / `--h3`):** `quinn` QUIC v1 with **BBR congestion control**, RFC 9221 Datagrams, RFC 9484 `cf-connect-ip`, 4 MB UDP socket buffers, GSO/GRO batching, and pre-handshake **ICE STUN + QUIC-v2 bait** opener on the exact same 5-tuple. Automatically falls back to MASQUE H2 if UDP/QUIC is blocked!
   - **MASQUE H2 (`--h2`):** `tokio-rustls` TLS 1.3 mTLS (ECDSA P-256 + SPKI pinning) with automatic **ClientHello SNI Fragmentation** (`--fragment`), 1500 B tunnel MTU, 16–32 MB HTTP/2 flow-control windows, 64 KiB max frame size, and 32 KiB outbound capsule coalescing.
