@@ -298,7 +298,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VER=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
-          TAG="alfredcore-b${GITHUB_RUN_NUMBER}"
+          if gh release view "v${VER}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            TAG="v${VER}-b${GITHUB_RUN_NUMBER}"
+            TITLE="AlfredCore v${VER} (Build #${GITHUB_RUN_NUMBER})"
+          else
+            TAG="v${VER}"
+            TITLE="AlfredCore v${VER}"
+          fi
           gh release create "$TAG" dist/* \
-            --title "AlfredCore v${VER} - Build #${GITHUB_RUN_NUMBER}" \
+            --title "$TITLE" \
             --notes "AlfredCore v${VER}: Pure-Rust MASQUE (HTTP/3 QUIC BBR + HTTP/2 TLS 1.3 SNI-Fragment), WireGuard Turbo, Gool/WoW + IPv6 NAT64 exit shifting, MASQUE-in-MASQUE, AlfredProto v2, region-reliable Psiphon + Termux/Android/Linux/Windows bundles with bundled PIE psiphon-tunnel-core and SHA256SUMS.txt."
